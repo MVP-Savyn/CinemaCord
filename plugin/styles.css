@@ -1,0 +1,575 @@
+/* CinemaCord Styles (Pure Discord Voice Call Activity Tile & Chat Pill) */
+.cc-grid-host {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    justify-content: center !important;
+    align-content: center !important;
+    gap: 12px !important;
+    padding: 12px !important;
+    width: 100% !important;
+    height: 100% !important;
+    box-sizing: border-box !important;
+}
+
+.cc-grid-host > :not(#cc-activity-tile) {
+    flex: 1 1 240px !important;
+    width: auto !important;
+    min-width: 180px !important;
+    max-width: 32% !important;
+    height: auto !important;
+    aspect-ratio: 16 / 9 !important;
+    max-height: 100% !important;
+    align-self: center !important;
+}
+
+.cc-grid-host > :not(#cc-activity-tile) > [class*="tile_"] {
+    width: 100% !important;
+    height: 100% !important;
+}
+
+.cc-grid-host[data-cc-peers="1"] > :not(#cc-activity-tile) {
+    flex: 1 1 0 !important;
+    max-width: calc(50% - 10px) !important;
+}
+
+.cc-grid-host > #cc-activity-tile {
+    flex: 1.5 1 400px !important;
+    min-width: 220px !important;
+    max-width: 64% !important;
+    width: auto !important;
+    height: auto !important;
+    aspect-ratio: 16 / 9 !important;
+    max-height: 100% !important;
+    align-self: center !important;
+}
+
+.cc-grid-host[data-cc-peers="1"] > #cc-activity-tile {
+    flex: 1 1 0 !important;
+    min-width: 220px !important;
+    max-width: calc(50% - 10px) !important;
+}
+
+.cc-activity-tile {
+    position: relative;
+    flex: 1 1 360px;
+    min-width: 260px;
+    min-height: 180px;
+    aspect-ratio: 16 / 9;
+    max-width: 100%;
+    max-height: 100%;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #0e0b1a;
+    pointer-events: auto !important;
+    align-self: center;
+    justify-self: center;
+}
+
+.cc-activity-tile.floating-fallback {
+    position: fixed;
+    right: 20px;
+    bottom: 84px;
+    width: min(520px, 44vw);
+    height: min(296px, 42vh);
+    flex: none;
+    z-index: 9600;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.78);
+}
+
+.cc-activity-tile.maximized {
+    position: fixed !important;
+    z-index: 9850 !important;
+    border-radius: 10px;
+    flex: none !important;
+    aspect-ratio: auto !important;
+    max-width: none !important;
+    max-height: none !important;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.88);
+}
+
+.cc-activity-tile.pip-mode {
+    position: fixed !important;
+    z-index: 9800 !important;
+    border-radius: 12px;
+    border: 1.5px solid rgba(157, 130, 255, 0.56);
+    flex: none !important;
+    aspect-ratio: auto !important;
+    min-width: 240px !important;
+    min-height: 135px !important;
+    max-width: none !important;
+    max-height: none !important;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.86), 0 0 26px rgba(109, 74, 255, 0.28);
+}
+
+.cc-pip-capture-shield {
+    position: fixed;
+    inset: 0;
+    z-index: 99999;
+    background: transparent;
+    user-select: none;
+}
+
+.cc-activity-frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+    background: #0e0b1a;
+}
+
+.cc-activity-invite {
+    width: 100%;
+    height: 100%;
+    min-height: 200px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 20px;
+    text-align: center;
+    background: radial-gradient(circle at 50% 28%, rgba(123, 91, 245, 0.28), #0e0b1a 74%);
+    color: #f5f3ff;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    position: relative;
+}
+
+.cc-invite-emblem {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #6845e8, #9d82ff);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    box-shadow: 0 0 22px rgba(123, 91, 245, 0.55);
+}
+
+.cc-invite-title {
+    font-size: 14px;
+    font-weight: 700;
+    max-width: 90%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cc-invite-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.cc-invite-join-btn {
+    border: 1px solid rgba(196, 181, 253, 0.48);
+    background: linear-gradient(135deg, #6e4cf0, #8b6eff);
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 7px 18px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 6px 20px rgba(123, 91, 245, 0.45);
+    transition: transform 0.12s ease, filter 0.12s ease;
+}
+
+.cc-invite-join-btn:hover {
+    transform: translateY(-1px);
+    filter: brightness(1.08);
+}
+
+.cc-invite-dismiss {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 1px solid rgba(139, 110, 255, 0.28);
+    background: rgba(14, 11, 26, 0.7);
+    color: #cfc6f7;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+}
+
+.cc-invite-dismiss:hover {
+    background: rgba(123, 91, 245, 0.32);
+    color: #ffffff;
+}
+
+.cc-chat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, rgba(123, 91, 245, 0.28), rgba(139, 110, 255, 0.18));
+    border: 1px solid rgba(157, 130, 255, 0.42);
+    color: #f5f3ff;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    pointer-events: auto;
+}
+
+.cc-chat-pill:hover {
+    background: linear-gradient(135deg, rgba(123, 91, 245, 0.42), rgba(157, 130, 255, 0.30));
+}
+
+/* Single Stremio-purple CinemaCord button inside Discord's Voice Call bar */
+.cc-voice-bar-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1px solid rgba(157, 130, 255, 0.45);
+    background: rgba(20, 15, 42, 0.92);
+    color: #b79eff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    margin: 0 4px;
+    flex-shrink: 0;
+    pointer-events: auto !important;
+    transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+
+.cc-voice-bar-btn:hover {
+    background: linear-gradient(135deg, #6e4cf0, #8b6eff);
+    color: #ffffff;
+    box-shadow: 0 0 18px rgba(139, 110, 255, 0.58);
+    transform: translateY(-1px);
+}
+
+/* Right-click URL prompt modal */
+.cc-url-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10050;
+    background: rgba(6, 7, 12, 0.44);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.cc-url-modal {
+    width: min(448px, 100%);
+    background: rgba(20, 22, 32, 0.64);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: 0 22px 64px rgba(0, 0, 0, 0.56);
+    color: #f5f3ff;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.cc-mode-modal {
+    padding: 14px 16px;
+}
+
+.cc-url-modal-title {
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.cc-url-modal-desc {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: rgba(236, 232, 255, 0.78);
+    margin: 0;
+}
+
+.cc-url-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid rgba(157, 130, 255, 0.36);
+    background: rgba(8, 6, 18, 0.9);
+    color: #ffffff;
+    font-size: 13px;
+    outline: none;
+}
+
+.cc-url-input:focus {
+    border-color: #9d82ff;
+    box-shadow: 0 0 0 2px rgba(157, 130, 255, 0.22);
+}
+
+.cc-url-error {
+    font-size: 12px;
+    color: #fca5a5;
+    min-height: 16px;
+}
+
+.cc-url-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.cc-url-btn {
+    border: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.cc-url-btn.cancel {
+    background: rgba(255, 255, 255, 0.1);
+    color: #e5e7eb;
+}
+
+.cc-url-btn.confirm {
+    background: linear-gradient(135deg, #6e4cf0, #8b6eff);
+    color: #ffffff;
+}
+
+.cc-mode-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 4px;
+}
+
+.cc-mode-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    text-align: left;
+    padding: 12px 14px;
+    border-radius: 11px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.045);
+    color: #f5f3ff;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+
+.cc-mode-card:hover {
+    border-color: rgba(196, 181, 253, 0.45);
+    background: rgba(255, 255, 255, 0.095);
+    transform: translateY(-1px);
+}
+
+.cc-mode-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 700;
+}
+
+.cc-mode-card-desc {
+    font-size: 12px;
+    line-height: 1.4;
+    color: rgba(236, 232, 255, 0.78);
+}
+
+.cc-mode-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+
+.cc-mode-seg-btn {
+    border: 1px solid rgba(157, 130, 255, 0.28);
+    background: rgba(24, 19, 46, 0.72);
+    color: rgba(236, 232, 255, 0.84);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.cc-mode-seg-btn.active {
+    border-color: rgba(196, 181, 253, 0.72);
+    background: linear-gradient(135deg, rgba(110, 76, 240, 0.52), rgba(139, 110, 255, 0.36));
+    color: #ffffff;
+}
+
+.cc-invite-sub {
+    font-size: 11px;
+    font-weight: 600;
+    color: #c4b5fd;
+    background: rgba(139, 110, 255, 0.2);
+    border: 1px solid rgba(167, 139, 250, 0.35);
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+
+.cc-mode-section {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: rgba(196, 181, 253, 0.72);
+    margin: 4px 2px -2px;
+}
+
+.cc-mode-card-rich {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 13px;
+}
+
+.cc-mode-icon {
+    flex-shrink: 0;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.cc-mode-icon.tunnel {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.36);
+    color: #7dd3fc;
+}
+
+.cc-mode-icon.torrent {
+    background: rgba(168, 85, 247, 0.16);
+    border-color: rgba(192, 132, 252, 0.4);
+    color: #d8b4fe;
+}
+
+.cc-mode-icon.best {
+    background: rgba(245, 196, 81, 0.14);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: #fcd34d;
+}
+
+.cc-mode-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.cc-mode-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+}
+
+.cc-mode-pill.tunnel {
+    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.15);
+    border-color: rgba(56, 189, 248, 0.35);
+}
+
+.cc-mode-pill.torrent {
+    color: #e9d5ff;
+    background: rgba(168, 85, 247, 0.22);
+    border-color: rgba(192, 132, 252, 0.4);
+}
+
+.cc-mode-pill.best {
+    color: #fef08a;
+    background: linear-gradient(135deg, rgba(245, 196, 81, 0.26), rgba(217, 155, 38, 0.16));
+    border-color: rgba(251, 191, 36, 0.62);
+    box-shadow: 0 0 12px rgba(245, 196, 81, 0.18);
+}
+
+@keyframes cc-tile-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.cc-activity-loading {
+    width: 100%;
+    height: 100%;
+    min-height: 160px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 11, 18, 0.72);
+    backdrop-filter: blur(8px);
+}
+
+.cc-tile-spinner {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 2.5px solid rgba(255, 255, 255, 0.14);
+    border-top-color: #a78bfa;
+    animation: cc-tile-spin 0.75s linear infinite;
+}
+
+.cc-url-btn.pick {
+    margin-right: auto;
+    background: rgba(139, 110, 255, 0.16);
+    border: 1px solid rgba(167, 139, 250, 0.38);
+    color: #e9d5ff;
+}
+
+.cc-url-btn.pick:hover {
+    background: rgba(139, 110, 255, 0.28);
+}
+
+@keyframes cc-drop-bob {
+    0%, 100% {
+        transform: translate(-50%, -50%);
+    }
+    50% {
+        transform: translate(-50%, calc(-50% - 6px));
+    }
+}
+
+.cc-call-drop-frame {
+    position: fixed;
+    pointer-events: none;
+    z-index: 1150;
+    border: 2px dashed rgba(139, 110, 255, 0.85);
+    border-radius: 14px;
+    background: radial-gradient(
+        circle at 50% 60%,
+        rgba(110, 76, 240, 0.16),
+        rgba(110, 76, 240, 0.04) 68%,
+        transparent 100%
+    );
+    box-sizing: border-box;
+}
+
+.cc-call-drop-emblem {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 58px;
+    height: 58px;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(17, 19, 28, 0.88);
+    border: 1.5px solid rgba(167, 139, 250, 0.88);
+    color: #ddd6fe;
+    box-shadow: 0 8px 28px rgba(110, 76, 240, 0.42);
+    animation: cc-drop-bob 1.15s ease-in-out infinite;
+}

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Documentación // CinemaCord</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <meta name="description" content="Guía técnica de CinemaCord: Modo Túnel Cloudflare vs Torrent Directo, OpenSubtitles en grupo, alineación keyframe, PiP en llamada e instaladores." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="stremio">
+  <div class="ambient-light light-top-left" aria-hidden="true"></div>
+  <div class="ambient-light light-mid-right" aria-hidden="true"></div>
+  <div class="ambient-light light-bottom-center" aria-hidden="true"></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a href="index.html" class="nav-pill" title="Volver a inicio">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg>
+        <span>CinemaCord</span>
+      </a>
+      <a href="index.html#sec-install" class="nav-pill nav-pill-ghost">
+        <span>Descargar</span>
+      </a>
+      <a href="https://github.com/MVP-Savyn/CinemaCord" target="_blank" rel="noopener" class="nav-pill nav-pill-ghost">
+        <span>GitHub</span>
+      </a>
+    </div>
+    <div class="nav-right">
+      <div class="circles-tray open" role="group" aria-label="Selector de ambiente">
+        <button type="button" class="circle-btn active" data-theme="stremio" title="Ambiente Stremio Violet"></button>
+        <button type="button" class="circle-btn" data-theme="cyber" title="Ambiente Ciber P2P"></button>
+        <button type="button" class="circle-btn" data-theme="cinema" title="Ambiente Cine Ámbar"></button>
+      </div>
+    </div>
+  </nav>
+
+  <div class="docs-layout">
+    <aside class="docs-sidebar" aria-label="Índice de documentación">
+      <div class="docs-side-title">Documentación</div>
+      <a href="#doc-modos" class="docs-side-link active">Túnel vs Torrent Directo</a>
+      <a href="#doc-reproductor" class="docs-side-link">Reproductor y Subtítulos</a>
+      <a href="#doc-sincronizacion" class="docs-side-link">Saltos y Keyframes</a>
+      <a href="#doc-pip-movil" class="docs-side-link">Llamada, PiP y Android</a>
+      <a href="#doc-instalacion" class="docs-side-link">Instalación y Rutas</a>
+    </aside>
+
+    <main class="docs-main">
+      <section class="docs-hero">
+        <div class="section-badge-tag">MANUAL TÉCNICO</div>
+        <h1>Documentación de <span class="highlight">CinemaCord</span></h1>
+        <p>
+          Todo sobre los dos modos de transmisión, la sincronización exacta por <em>keyframe</em>, el uso de OpenSubtitles y los instaladores no destructivos sobre Vencord o Equicord.
+        </p>
+      </section>
+
+      <section class="docs-card" id="doc-modos">
+        <h2>1. Túnel Cloudflare vs Torrent Directo</h2>
+        <div class="docs-table-wrap">
+          <table class="docs-table">
+            <thead>
+              <tr>
+                <th>Modo</th>
+                <th>Quién puede verlo</th>
+                <th>Subida vídeo host</th>
+                <th>OpenSubtitles</th>
+                <th>Aviso previo</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>🌐 Túnel Cloudflare</strong></td>
+                <td>PC plugin, Chrome/Firefox web y móvil Android</td>
+                <td>Compartida vía HLS + WebRTC P2P</td>
+                <td>Cargados en host + cliente</td>
+                <td>No requiere aviso especial</td>
+              </tr>
+              <tr>
+                <td><strong>🧲 Torrent Directo</strong></td>
+                <td>Usuarios de Discord PC con CinemaCord</td>
+                <td>0 KB/s vídeo (solo SSE JSON)</td>
+                <td>Cada PC los carga localmente</td>
+                <td>Aviso obligatorio antes de unirse</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="docs-callout warn">
+          <strong>Sobre navegadores web y móvil en Torrent Directo:</strong> Los navegadores estándar (Chrome en Android, Safari, etc.) no permiten abrir conexiones BitTorrent TCP/UDP directas ni decodificar MKV/AC3 sin FFmpeg. Por ello, si abren un enlace de Torrent Directo fuera del plugin, verán un aviso claro con opción de copiar el <code>magnet:</code>.
+        </div>
+      </section>
+
+      <section class="docs-card" id="doc-reproductor">
+        <h2>2. Reproductor HLS/fMP4, Stremio y OpenSubtitles</h2>
+        <ul>
+          <li><strong>Direct Play y Remux Passthrough:</strong> Siempre que el navegador soporte el códec (<code>h264</code> / <code>hevc</code>), FFmpeg remultiplexa sin recomprimir (<code>-c:v copy</code>) o sirve rangos directos sin uso de CPU.</li>
+          <li><strong>Transcodificación GPU automática:</strong> Si el vídeo es 10-bit incompatible (Hi10P) o códec no soportado, activa NVENC/AMF/QSV o <code>libx264</code> 1080p automáticamente.</li>
+          <li><strong>OpenSubtitles v3 + incrustados:</strong> Soporta subtítulos WebVTT extraídos de MKV, OpenSubtitles por <code>videoHash</code>/tamaño y carga manual de archivos <code>.srt</code> / <code>.vtt</code> / <code>.ass</code>.</li>
+          <li><strong>Lanzador rápido por URL:</strong> Haz <strong>clic derecho</strong> sobre el botón de CinemaCord (en el chat o la barra de llamada) para pegar directamente una sala <code>/cinema/...</code>, un <code>magnet:</code> o un vídeo HTTP.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-sincronizacion">
+        <h2>3. Saltos sincronizados y alineación Keyframe</h2>
+        <p>
+          Cuando el host cambia de minuto en modo <code>remux</code>, CinemaCord consulta con <code>ffprobe</code> el <em>keyframe</em> previo real antes de lanzar FFmpeg, alinea <code>startOffsetSec</code> y <code>baseTimeSec</code> al mismo PTS exacto y solo publica el estado actualizado cuando los segmentos ya están listos. Durante el salto, el botón de Play queda bloqueado para evitar arranques descompasados.
+        </p>
+      </section>
+
+      <section class="docs-card" id="doc-pip-movil">
+        <h2>4. Mosaico de llamada, PiP y Android</h2>
+        <ul>
+          <li><strong>PC:</strong> Escala vinculada al monitor (no se encoge al reducir la ventana de Discord), PiP flotante arrastrable y redimensionable con botón derecho, y salida de pantalla completa de vuelta a la cuadrícula.</li>
+          <li><strong>Móvil Android:</strong> Escala táctil ampliada (<code>--ui-unit</code> de 18.5–22.5 px y subtítulos mayores en <code>pointer: coarse</code>) y soporte para PiP del sistema operativo.</li>
+          <li><strong>Fin de sesión limpio:</strong> Solo los espectadores ven el aviso «El host ha terminado la sesión.» al cerrar la transmisión.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-instalacion">
+        <h2>5. Rutas de instalación</h2>
+        <ul>
+          <li><strong>Windows:</strong> <code>%LOCALAPPDATA%\CinemaCord\addon-dist</code></li>
+          <li><strong>macOS:</strong> <code>~/Library/Application Support/CinemaCord/addon-dist</code></li>
+          <li><strong>Linux:</strong> <code>~/.local/share/CinemaCord/addon-dist</code></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

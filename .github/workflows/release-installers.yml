@@ -1,0 +1,127 @@
+name: Build & Release CinemaCord Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-addon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies & build addon-dist
+        run: |
+          npm ci --ignore-scripts
+          npm run build:addon
+      - name: Package CinemaCord-Addon.zip
+        run: |
+          mkdir -p release-out/zips
+          (cd release-out/addon-dist && zip -r ../zips/CinemaCord-Addon.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: addon-dist
+          path: |
+            release-out/addon-dist
+            release-out/zips/CinemaCord-Addon.zip
+
+  build-windows:
+    needs: build-addon
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: addon-dist
+          path: release-out
+      - name: Build Windows Installer (.exe) with Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $ver = "${{ github.event.inputs.version || '0.1.0' }}"
+          if ("${{ github.ref_name }}".StartsWith("v")) {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          }
+          & $iscc "/DMyAppVersion=$ver" "installer\CinemaCord.iss"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: release-out/CinemaCord-Installer.exe
+
+  build-macos:
+    needs: build-addon
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: addon-dist
+          path: release-out
+      - name: Build macOS .pkg Installer
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          VER="${VER:-${{ github.event.inputs.version || '0.1.0' }}}"
+          chmod +x installer/macos/build-macos-pkg.sh installer/macos/postinstall
+          ./installer/macos/build-macos-pkg.sh "$VER" "release-out/addon-dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: release-out/macos/CinemaCord-macOS-Installer.pkg
+
+  build-linux:
+    needs: build-addon
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: addon-dist
+          path: release-out
+      - name: Install rpmbuild
+        run: sudo apt-get update && sudo apt-get install -y rpm
+      - name: Build Linux .deb and .rpm packages
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          VER="${VER:-${{ github.event.inputs.version || '0.1.0' }}}"
+          chmod +x installer/linux/build-linux-pkgs.sh installer/linux/install.sh
+          ./installer/linux/build-linux-pkgs.sh "$VER" "release-out/addon-dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            release-out/linux/CinemaCord-Linux.deb
+            release-out/linux/CinemaCord-Linux.rpm
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-addon, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          files: |
+            artifacts/addon-dist/zips/CinemaCord-Addon.zip
+            artifacts/windows-installer/CinemaCord-Installer.exe
+            artifacts/macos-installer/CinemaCord-macOS-Installer.pkg
+            artifacts/linux-packages/CinemaCord-Linux.deb
+            artifacts/linux-packages/CinemaCord-Linux.rpm

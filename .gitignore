@@ -1,0 +1,7 @@
+node_modules/
+release-out/
+*.log
+*.tmp
+init_*.mp4
+.DS_Store
+Thumbs.db

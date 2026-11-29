@@ -1,0 +1,161 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const outDir = path.join(rootDir, "release-out", "addon-dist");
+
+const require = createRequire(import.meta.url);
+const esbuild = require("esbuild");
+
+fs.mkdirSync(outDir, { recursive: true });
+
+// 1. Build addon-native.cjs (Main Electron process)
+const cspShimPlugin = {
+    name: "cinemacord-csp-shim",
+    setup(build) {
+        build.onResolve({ filter: /^@main\/csp$/ }, () => ({
+            path: "@main/csp",
+            namespace: "cc-csp"
+        }));
+        build.onLoad({ filter: /.*/, namespace: "cc-csp" }, () => ({
+            contents: `
+export const ConnectSrc = ["connect-src"];
+export const ImageAndMediaSrc = ["img-src", "media-src", "connect-src"];
+export const FrameSrc = ["frame-src", "child-src"];
+export const CspPolicies = globalThis.__CINEMACORD_CSP_POLICIES__ || (globalThis.__CINEMACORD_CSP_POLICIES__ = {});
+`,
+            loader: "js"
+        }));
+    }
+};
+
+await esbuild.build({
+    entryPoints: [path.join(rootDir, "plugin", "native.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node20",
+    outfile: path.join(outDir, "addon-native.cjs"),
+    external: ["electron", "original-fs"],
+    plugins: [cspShimPlugin],
+    minify: true,
+    logLevel: "info"
+});
+
+// 2. Build addon-renderer.js + addon-renderer.css (Renderer process)
+const lazyHelperCode = `
+function __lazy(getter) {
+    return new Proxy(function () {}, {
+        get(_, prop) {
+            const t = getter();
+            if (t == null) return undefined;
+            const v = t[prop];
+            return typeof v === "function" ? v.bind(t) : v;
+        },
+        apply(_, thisArg, args) { return getter().apply(thisArg, args); }
+    });
+}
+function __fn(getter) { return function (...args) { return getter().apply(this, args); }; }
+`;
+
+const vencordGlobalsPlugin = {
+    name: "cinemacord-vencord-globals",
+    setup(build) {
+        const virtualModules = {
+            "@webpack/common": `${lazyHelperCode}
+export const React = __lazy(() => window.Vencord.Webpack.Common.React);
+export const ReactDOM = __lazy(() => window.Vencord.Webpack.Common.ReactDOM);
+export const UserStore = __lazy(() => window.Vencord.Webpack.Common.UserStore);
+export const openModal = __fn(() => window.Vencord.Webpack.Common.openModal);
+export const showToast = __fn(() => window.Vencord.Webpack.Common.showToast);
+export const useEffect = __fn(() => window.Vencord.Webpack.Common.useEffect);
+export const useMemo = __fn(() => window.Vencord.Webpack.Common.useMemo);
+export const useRef = __fn(() => window.Vencord.Webpack.Common.useRef);
+export const useState = __fn(() => window.Vencord.Webpack.Common.useState);
+`,
+            "@api/ChatButtons": `export const ChatBarButton = (props) => window.Vencord.Webpack.Common.React.createElement(window.Vencord.Api.ChatButtons.ChatBarButton, props);`,
+            "@api/Settings": `${lazyHelperCode}
+export const definePluginSettings = __fn(() => window.Vencord.Api.Settings.definePluginSettings);
+`,
+            "@utils/discord": `${lazyHelperCode}
+export const copyWithToast = __fn(() => window.Vencord.Util.copyWithToast);
+export const getCurrentChannel = __fn(() => window.Vencord.Util.getCurrentChannel);
+export const sendMessage = __fn(() => window.Vencord.Util.sendMessage);
+`,
+            "@utils/types": `
+export default function definePlugin(p) { return p; }
+export const OptionType = { STRING: 0, NUMBER: 1, BIGINT: 2, BOOLEAN: 3, SELECT: 4, SLIDER: 5, COMPONENT: 6, CUSTOM: 7 };
+`
+        };
+
+        build.onResolve({ filter: /^@(webpack|api|utils)\// }, args => {
+            if (args.path in virtualModules) return { path: args.path, namespace: "cc-vc-global" };
+            return null;
+        });
+        build.onLoad({ filter: /.*/, namespace: "cc-vc-global" }, args => ({
+            contents: virtualModules[args.path],
+            loader: "js"
+        }));
+    }
+};
+
+const entryCode = `
+import pluginDef from "../plugin/index.tsx";
+(function () {
+    try {
+        const VC = window.Vencord;
+        if (!VC?.Plugins?.plugins || VC.Plugins.plugins.CinemaCord) return;
+        const p = pluginDef;
+        VC.Plugins.plugins[p.name] = p;
+        const Settings = VC.Settings || VC.Api?.Settings?.Settings;
+        if (Settings?.plugins && !Settings.plugins[p.name]) {
+            Settings.plugins[p.name] = { enabled: true };
+        }
+        if (p.settings) p.settings.pluginName = p.name;
+        if (typeof p.renderMessageAccessory === "function") {
+            p.renderMessageAccessory = p.renderMessageAccessory.bind(p);
+        }
+        for (const apiName of ["ChatInputButtonAPI", "MessageAccessoriesAPI"]) {
+            const apiPlugin = VC.Plugins.plugins[apiName];
+            if (!apiPlugin) continue;
+            apiPlugin.isDependency = true;
+            if (Settings?.plugins) Settings.plugins[apiName] = { ...(Settings.plugins[apiName] || {}), enabled: true };
+        }
+        console.log("[CinemaCord Add-on] Registrado dinámicamente en Vencord/Equicord.");
+    } catch (err) {
+        console.error("[CinemaCord Add-on] Error registrando plugin:", err);
+    }
+})();
+`;
+
+const tmpEntry = path.join(rootDir, "addon", ".addon-entry.tmp.ts");
+fs.writeFileSync(tmpEntry, entryCode, "utf8");
+try {
+    await esbuild.build({
+        entryPoints: [tmpEntry],
+        bundle: true,
+        platform: "browser",
+        format: "iife",
+        target: "es2022",
+        jsx: "transform",
+        jsxFactory: "window.Vencord.Webpack.Common.React.createElement",
+        jsxFragment: "window.Vencord.Webpack.Common.React.Fragment",
+        outfile: path.join(outDir, "addon-renderer.js"),
+        plugins: [vencordGlobalsPlugin],
+        minify: true,
+        logLevel: "info"
+    });
+} finally {
+    try { fs.unlinkSync(tmpEntry); } catch {}
+}
+
+fs.copyFileSync(path.join(__dirname, "chain-loader.js"), path.join(outDir, "chain-loader.js"));
+fs.copyFileSync(path.join(__dirname, "addon-preload.js"), path.join(outDir, "addon-preload.js"));
+
+for (const f of fs.readdirSync(outDir)) {
+    const sz = fs.statSync(path.join(outDir, f)).size;
+    console.log(`CINEMACORD ADDON: ${f} (${(sz / 1024).toFixed(1)} KB)`);
+}

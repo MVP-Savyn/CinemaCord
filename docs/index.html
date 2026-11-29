@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CinemaCord // Stremio &amp; Cine Sincronizado en Llamadas de Discord</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <meta name="description" content="Add-on no destructivo para Vencord/Equicord: integra Stremio en tus llamadas de voz de Discord con Modo Túnel Cloudflare (apto móvil) o Modo Torrent Directo (solo plugin PC) con OpenSubtitles sincronizados." />
+  <meta property="og:title" content="CinemaCord // Cine Sincronizado en Llamadas de Discord" />
+  <meta property="og:description" content="Mosaico nativo en llamadas de Discord con pipeline HLS/fMP4 RTX + Remux 0% CPU, saltos alineados al keyframe, OpenSubtitles y Torrent Directo." />
+  <meta property="og:type" content="website" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="stremio">
+  <div class="bg-canvas-wrap active" id="bgCanvasWrap" aria-hidden="true">
+    <canvas id="bgCanvas"></canvas>
+    <div class="bg-canvas-overlay"></div>
+  </div>
+
+  <div class="ambient-light light-top-left" aria-hidden="true"></div>
+  <div class="ambient-light light-mid-right" aria-hidden="true"></div>
+  <div class="ambient-light light-bottom-center" aria-hidden="true"></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a href="https://github.com/MVP-Savyn" target="_blank" rel="noopener" class="nav-pill" title="Perfil de GitHub de MVP-Savyn">
+        <img src="https://github.com/MVP-Savyn.png" alt="MVP-Savyn" class="avatar-img" onerror="this.style.display='none'" />
+        <span>MVP-Savyn</span>
+      </a>
+      <a href="#sec-install" class="nav-pill nav-pill-ghost">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>Instalación</span>
+      </a>
+      <a href="#sec-architecture" class="nav-pill nav-pill-ghost">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
+        <span>Arquitectura</span>
+      </a>
+      <a href="docs.html" class="nav-pill nav-pill-ghost">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>Documentación</span>
+      </a>
+    </div>
+
+    <div class="nav-right">
+      <div class="anim-widget">
+        <button type="button" class="btn-animar active" id="btnAnimar" title="Activar / Desactivar fondo animado">
+          <span>Fondo</span>
+        </button>
+        <div class="circles-tray open" id="circlesTray" role="group" aria-label="Selector de ambiente">
+          <button type="button" class="circle-btn active" data-theme="stremio" title="Ambiente Stremio Violet"></button>
+          <button type="button" class="circle-btn" data-theme="cyber" title="Ambiente Ciber P2P"></button>
+          <button type="button" class="circle-btn" data-theme="cinema" title="Ambiente Cine Ámbar"></button>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <aside class="side-index-nav" id="sideIndexNav" aria-label="Índice de secciones">
+    <a href="#sec-hero" class="side-index-dot active">
+      <span class="side-dot-label">Inicio</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-player-demo" class="side-index-dot">
+      <span class="side-dot-label">Reproductor</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-pillars" class="side-index-dot">
+      <span class="side-dot-label">Modos &amp; Motor</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-architecture" class="side-index-dot">
+      <span class="side-dot-label">Arquitectura</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-install" class="side-index-dot">
+      <span class="side-dot-label">Instalación</span>
+      <span class="side-dot-bar"></span>
+    </a>
+  </aside>
+
+  <main class="container">
+    <section class="hero" id="sec-hero">
+      <div class="hero-brand-block">
+        <div class="brand-logo-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="8 5 19 12 8 19 8 5"/>
+          </svg>
+        </div>
+        <span class="brand-wordmark">CinemaCord</span>
+        <span class="brand-badge">ADD-ON NO DESTRUCTIVO · VENCORD &amp; EQUICORD</span>
+      </div>
+
+      <h1>
+        Stremio dentro de tu llamada.<br />
+        <span class="gradient-text">Cine sincronizado en 1 clic.</span>
+      </h1>
+
+      <p class="hero-lead">
+        Abre cualquier película o serie de <strong>Stremio</strong> o enlace magnet directamente como mosaico en la llamada de voz de Discord.
+        Elige al vuelo entre <strong>Túnel Cloudflare</strong> (PC, navegador y móvil Android) o <strong>Torrent Directo</strong> (máxima fluidez para usuarios con el plugin), con <strong>OpenSubtitles</strong>, <strong>PiP arrastrable</strong> y saltos exactos al <em>keyframe</em>.
+      </p>
+
+      <div class="hero-cta-row">
+        <div class="cascade-cta">
+          <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Installer.exe" class="main-cta-btn">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            <span>Descargar para Windows (.exe)</span>
+          </a>
+          <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-macOS-Installer.pkg" class="cascade-sub cascade-sub-1" title="Descargar instalador gráfico para macOS (.pkg)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.32c.67-.81 1.12-1.94 1-3.07-.96.04-2.13.64-2.82 1.45-.62.71-1.16 1.86-1.01 2.96 1.07.08 2.16-.54 2.83-1.34"/></svg>
+            <span>macOS (.pkg)</span>
+          </a>
+          <button type="button" id="btnLinuxCascade" class="cascade-sub cascade-sub-2" title="Instalar en Linux (curl / .deb / .rpm)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.5 2C10.1 2 8.7 3.8 8.7 6.5c0 1.4.2 2.4-.5 3.7-.9 1.6-2.4 3.2-2.6 5.4-.1 1.1.3 2.2 1.1 2.9-.5.5-.9 1.1-.8 1.8.2.9 1.4 1.2 2.7 1.2 1.1 0 2.1-.2 2.8-.6.4.1.8.1 1.2.1s.8 0 1.2-.1c.7.4 1.7.6 2.8.6 1.3 0 2.5-.3 2.7-1.2.1-.7-.3-1.3-.8-1.8.8-.7 1.2-1.8 1.1-2.9-.2-2.2-1.7-3.8-2.6-5.4-.7-1.3-.5-2.3-.5-3.7C16.5 3.8 14.9 2 12.5 2z"/></svg>
+            <span>Linux</span>
+          </button>
+        </div>
+
+        <a href="#sec-player-demo" class="secondary-cta-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7-11-7Z"/></svg>
+          <span>Probar Reproductor</span>
+        </a>
+
+        <a href="docs.html" class="ghost-cta-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>Documentación</span>
+        </a>
+
+        <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest" target="_blank" rel="noopener" class="ghost-cta-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.07.78 2.15v3.19c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/></svg>
+          <span>Releases</span>
+        </a>
+      </div>
+
+      <div class="hero-stats-strip">
+        <div class="hero-stat">
+          <span class="hero-stat-num">2 Modos</span>
+          <span class="hero-stat-lbl">Túnel Cloudflare o Torrent Directo</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-num">0% CPU</span>
+          <span class="hero-stat-lbl">Direct Play / Remux / RTX NVENC</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-num">OpenSub</span>
+          <span class="hero-stat-lbl">Subtítulos hash exacto + Sync ±0.1s</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-num">Win/Mac</span>
+          <span class="hero-stat-lbl">Instaladores sin tocar Vencord</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- SIMULADOR INTERACTIVO -->
+    <section class="demo-section" id="sec-player-demo">
+      <div class="section-header-block">
+        <div class="section-badge-tag">SIMULADOR INTERACTIVO</div>
+        <h2>Reproductor integrado <span class="highlight">CinemaCord</span></h2>
+        <div class="section-title-line"></div>
+        <p class="section-intro-text">
+          Prueba el reproductor incluido en las llamadas: cambia entre <strong>Túnel Cloudflare</strong> y <strong>Torrent Directo</strong>, abre <strong>OpenSubtitles</strong>, ajusta el desfase en vivo o inspecciona la telemetría.
+        </p>
+      </div>
+
+      <div class="player-showcase-shell">
+        <div class="mock-stage" id="mockStage">
+          <div class="mock-cinema-frame" id="mockCinemaFrame">
+            <div class="cinema-stars"></div>
+            <div class="cinema-horizon"></div>
+            <div class="cinema-grid-floor"></div>
+            <div class="cinema-badge-corner" id="mockAspectBadge">Original · Keyframe exacto</div>
+            <div class="cinema-letterbox top"></div>
+            <div class="cinema-letterbox bottom"></div>
+          </div>
+
+          <div class="mock-top-bar">
+            <div class="mock-top-left">
+              <span class="mock-top-title">CinemaCord · Sala en Llamada</span>
+              <button type="button" class="mock-mode-pill" id="mockModePill" title="Cambiar entre Túnel Cloudflare y Torrent Directo">🌐 Modo: Túnel Cloudflare</button>
+            </div>
+            <div class="mock-top-actions">
+              <button type="button" class="mock-icon-btn" id="mockPipBtn" title="Ventana flotante PiP arrastrable">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="mock-osd" id="mockOsd"></div>
+
+          <div class="mock-sync-bar" id="mockSyncBar">
+            <button type="button" class="mock-sync-step" id="mockSyncMinus" title="Retrasar 0.1s">−</button>
+            <button type="button" class="mock-sync-val" id="mockSyncVal" title="Restablecer a 0.0s">0.0s</button>
+            <button type="button" class="mock-sync-step" id="mockSyncPlus" title="Adelantar 0.1s">+</button>
+            <button type="button" class="mock-sync-done" id="mockSyncDone" title="Cerrar modo sincronía" aria-label="Cerrar"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+          </div>
+
+          <div class="mock-sub-overlay" id="mockSubOverlay">
+            "Todos arrancan a la vez en el mismo keyframe.<br />Cada amigo elige su audio y sus subtítulos."
+          </div>
+
+          <div class="mock-popover" id="mockPopover"></div>
+
+          <div class="mock-osc">
+            <div class="mock-seek-bar" id="mockSeekBar" title="Haz clic para buscar">
+              <div class="mock-seek-fill" id="mockSeekFill"></div>
+              <div class="mock-seek-thumb" id="mockSeekThumb"></div>
+            </div>
+            <div class="mock-osc-row">
+              <div class="mock-osc-group">
+                <button type="button" class="mock-icon-btn" id="mockPlayBtn" title="Play / Pausa">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" id="mockPlaySvg"><path d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z"/></svg>
+                </button>
+                <button type="button" class="mock-icon-btn" id="mockBackBtn" title="-10s">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                </button>
+                <button type="button" class="mock-icon-btn" id="mockFwdBtn" title="+10s">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                </button>
+                <span class="mock-time" id="mockTime">00:24:40 / 01:37:00</span>
+              </div>
+
+              <div class="mock-osc-group">
+                <button type="button" class="mock-icon-btn" id="mockStatsBtn" title="Telemetría en vivo">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
+                </button>
+                <button type="button" class="mock-icon-btn" id="mockAspectBtn" title="Modo de pantalla">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10h2v4H8M16 14h-2v-4h2"/></svg>
+                </button>
+                <button type="button" class="mock-icon-btn accent" id="mockSubBtn" title="Subtítulos OpenSubtitles y Sync">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm0 14H4V6h16v12ZM6 10h2v2H6v-2Zm0 4h8v2H6v-2Zm10 0h2v2h-2v-2Zm-6-4h8v2h-8v-2Z"/></svg>
+                </button>
+                <button type="button" class="mock-icon-btn" id="mockAudioBtn" title="Pista de audio independiente">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h4v-8H5v-1a7 7 0 0 1 14 0v1h-4v8h4a2 2 0 0 0 2-2v-7a9 9 0 0 0-9-9Z"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo-hint-bar">
+          <span>Haz clic en <strong>🌐 Modo</strong>, <strong>Subtítulos</strong>, <strong>Audio</strong> o <strong>Globo (Telemetría)</strong> dentro del reproductor.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PILARES -->
+    <section class="pillars-section" id="sec-pillars">
+      <div class="section-header-block">
+        <div class="section-badge-tag">DOBLE MODO + MOTOR HLS</div>
+        <h2>¿Qué hace único a <span class="highlight">CinemaCord</span>?</h2>
+        <div class="section-title-line"></div>
+      </div>
+
+      <article class="pillar-card">
+        <div class="pillar-header-row">
+          <span class="pillar-num-badge">01</span>
+          <div>
+            <h3>Dos Modos de Emisión Seleccionables por el Host</h3>
+            <p class="pillar-sub">Al pulsar el icono de CinemaCord (o clic derecho para URL/Magnet) decides si emitir vídeo por túnel o compartir solo el torrent.</p>
+          </div>
+        </div>
+
+        <div class="methods-grid">
+          <div class="method-tile recommended">
+            <div class="method-top">
+              <span class="method-name">🌐 Túnel Cloudflare + P2P WebRTC</span>
+              <span class="method-tag primary">Universal</span>
+            </div>
+            <p>El host prepara una sola sesión HLS/fMP4 compartida (con asistencia WebRTC entre espectadores) accesible desde PC, navegador y Discord en móvil Android.</p>
+            <div class="method-foot">Sin instalar nada en invitados · Escala táctil Android optimizada</div>
+          </div>
+
+          <div class="method-tile">
+            <div class="method-top">
+              <span class="method-name">🧲 Torrent Directo (Solo Plugin PC)</span>
+              <span class="method-tag warn">0 KB/s subida host</span>
+            </div>
+            <p>Comparte únicamente el <code>infoHash</code>, <em>trackers</em> y la sincronización ligera SSE. Avisa antes de unirse, carga OpenSubtitles locales y soporta cualquier MKV/HEVC.</p>
+            <div class="method-foot">Máxima fluidez en grupo · Audio y subs propios por usuario</div>
+          </div>
+        </div>
+      </article>
+
+      <article class="pillar-card">
+        <div class="pillar-header-row">
+          <span class="pillar-num-badge">02</span>
+          <div>
+            <h3>Saltos Sincronizados y Subtítulos sin Desfase</h3>
+            <p class="pillar-sub">Detección previa de <em>keyframes</em> reales para que el tiempo del vídeo y los subtítulos coincidan milisegundo a milisegundo.</p>
+          </div>
+        </div>
+
+        <div class="feature-pills-row">
+          <span class="f-pill">Probing <code>ffprobe</code> de keyframe PTS</span>
+          <span class="f-pill">Bloqueo de Play durante saltos</span>
+          <span class="f-pill">Direct Play 0% CPU · Remux <code>-c:v copy</code></span>
+          <span class="f-pill">NVENC / QSV / AMF automático</span>
+          <span class="f-pill">Bypass CORS nativo en Stremio Web</span>
+        </div>
+
+        <p class="pillar-body">
+          Cuando el host salta de minuto en un torrent o archivo <code>.mkv</code>, el servidor pausa a todos, espera a que Stremio y FFmpeg generen los segmentos desde el <em>keyframe</em> exacto y entonces publica el estado final a todos a la vez. Así nadie arranca adelantado ni se desincronizan los subtítulos WebVTT / ASS / SRT.
+        </p>
+      </article>
+
+      <article class="pillar-card">
+        <div class="pillar-header-row">
+          <span class="pillar-num-badge">03</span>
+          <div>
+            <h3>Integración Total en Discord + Add-on No Destructivo</h3>
+            <p class="pillar-sub">Funciona encima de tu <strong>Vencord</strong> o <strong>Equicord</strong> actual (incluso encadenado junto a DiscordP2P) y sobrevive a actualizaciones.</p>
+          </div>
+        </div>
+
+        <div class="wt-compare-grid">
+          <div class="wt-box synced">
+            <div class="wt-box-head">Dentro de la llamada</div>
+            <ul>
+              <li>Mosaico integrado con los participantes o PiP libre arrastrable</li>
+              <li>Salir de pantalla completa en PC vuelve a la cuadrícula</li>
+              <li>Aviso limpio «El host ha terminado la sesión» al cerrar sala</li>
+              <li>Clic derecho en el botón CinemaCord para pegar URL o Magnet</li>
+            </ul>
+          </div>
+          <div class="wt-box local">
+            <div class="wt-box-head">Compatible con tu cliente actual</div>
+            <ul>
+              <li>No reemplaza ni rompe tu Vencord o Equicord instalado</li>
+              <li>Todos tus addons de Stremio cargan dentro de Discord</li>
+              <li>Escala por monitor en PC + botones grandes en Android</li>
+              <li>Desinstalación limpia desde Configuración de Windows o CLI</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ARQUITECTURA -->
+    <section class="arch-section" id="sec-architecture">
+      <div class="section-header-block">
+        <div class="section-badge-tag">ARQUITECTURA</div>
+        <h2>Cómo se conecta <span class="highlight">CinemaCord</span></h2>
+        <div class="section-title-line"></div>
+      </div>
+
+      <div class="flow-diagram">
+        <div class="flow-node">
+          <div class="flow-icon">🎬</div>
+          <h4>Stremio Web + Service</h4>
+          <p>Carga tus addons completos dentro de Electron y resuelve <code>infoHash</code> o streams directos en <code>127.0.0.1:11470</code>.</p>
+        </div>
+        <div class="flow-arrow" aria-hidden="true">→</div>
+        <div class="flow-node highlight-node">
+          <div class="flow-icon">⚡</div>
+          <h4>Shared HLS / Keyframe Sync</h4>
+          <p>Direct Play, Remux <code>-c:v copy</code> o GPU NVENC con alineación real al <em>keyframe</em> previo para subtítulos exactos.</p>
+        </div>
+        <div class="flow-arrow" aria-hidden="true">→</div>
+        <div class="flow-node">
+          <div class="flow-icon">🧲 / 🌐</div>
+          <h4>Túnel Cloudflare o Torrent Directo</h4>
+          <p>Emite el flujo a cualquier navegador/móvil por túnel o sincroniza torrents directos entre plugins PC.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSTALACIÓN -->
+    <section class="install-section" id="sec-install">
+      <div class="section-header-block">
+        <div class="section-badge-tag">INSTALADORES NATIVOS</div>
+        <h2>Descarga para <span class="highlight">Windows, macOS y Linux</span></h2>
+        <div class="section-title-line"></div>
+      </div>
+
+      <div class="install-steps">
+        <div class="step-card">
+          <span class="step-num">1</span>
+          <div class="step-body">
+            <h4>Windows — Instalador gráfico (.exe)</h4>
+            <p>
+              Descarga y ejecuta <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Installer.exe" style="color:var(--accent);font-weight:700;">CinemaCord-Installer.exe</a> (Inno Setup 6).
+            </p>
+            <p>
+              • Detecta Discord, PTB o Canary y encadena CinemaCord sin dañar Vencord, Equicord ni DiscordP2P.<br />
+              • Escribe configuración UTF-8 sin BOM, activa el plugin automáticamente y se registra en <em>Aplicaciones instaladas</em> de Windows.
+            </p>
+          </div>
+        </div>
+
+        <div class="step-card" id="sec-install-macos">
+          <span class="step-num">2</span>
+          <div class="step-body">
+            <h4>macOS — Instalador gráfico nativo (.pkg)</h4>
+            <p>
+              Descarga y abre <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-macOS-Installer.pkg" style="color:var(--accent);font-weight:700;">CinemaCord-macOS-Installer.pkg</a> (Apple Silicon &amp; Intel Universal).
+            </p>
+            <p>
+              • Asistente nativo sin abrir la terminal: instala el bundle en <code>~/Library/Application Support/CinemaCord</code>.<br />
+              • Encadena Discord / PTB / Canary conservando Vencord, Equicord o DiscordP2P y habilita CinemaCord en <code>settings.json</code> de forma segura.
+            </p>
+          </div>
+        </div>
+
+        <div class="step-card" id="sec-install-linux">
+          <span class="step-num">3</span>
+          <div class="step-body">
+            <h4>Linux — Instalador universal o paquetes .deb / .rpm</h4>
+            <p>
+              Compatible con Debian, Ubuntu, Arch, Fedora, openSUSE y Discord Flatpak:
+            </p>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(0,0,0,0.45);border:1px solid var(--border-color);flex-wrap:wrap;">
+              <code id="linuxCurlCmd" style="flex:1;min-width:220px;background:transparent;padding:0;word-break:break-all;">curl -fsSL https://mvp-savyn.github.io/CinemaCord/install.sh | bash</code>
+              <button type="button" class="copy-code-btn" id="btnCopyLinuxCurl">Copiar</button>
+            </div>
+            <p style="margin-top:10px;">
+              O descarga paquete nativo:
+              <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Linux.deb" style="color:var(--accent);font-weight:700;">CinemaCord-Linux.deb</a> ·
+              <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Linux.rpm" style="color:var(--accent);font-weight:700;">CinemaCord-Linux.rpm</a>
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <strong>CinemaCord</strong> · Ecosistema SavinCord por <a href="https://github.com/MVP-Savyn" target="_blank" rel="noopener">MVP-Savyn</a>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/MVP-Savyn/CinemaCord" target="_blank" rel="noopener">Repositorio GitHub</a>
+          <span>·</span>
+          <a href="docs.html">Documentación</a>
+          <span>·</span>
+          <a href="#sec-install">Descargas</a>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <div class="linux-modal-backdrop" id="linuxModal" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="linuxModalTitle">
+    <div class="linux-modal-card">
+      <div class="linux-modal-head">
+        <div class="linux-modal-title-wrap">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.5 2C10.1 2 8.7 3.8 8.7 6.5c0 1.4.2 2.4-.5 3.7-.9 1.6-2.4 3.2-2.6 5.4-.1 1.1.3 2.2 1.1 2.9-.5.5-.9 1.1-.8 1.8.2.9 1.4 1.2 2.7 1.2 1.1 0 2.1-.2 2.8-.6.4.1.8.1 1.2.1s.8 0 1.2-.1c.7.4 1.7.6 2.8.6 1.3 0 2.5-.3 2.7-1.2.1-.7-.3-1.3-.8-1.8.8-.7 1.2-1.8 1.1-2.9-.2-2.2-1.7-3.8-2.6-5.4-.7-1.3-.5-2.3-.5-3.7C16.5 3.8 14.9 2 12.5 2z"/></svg>
+          <h3 id="linuxModalTitle">Linux</h3>
+        </div>
+        <button type="button" class="linux-modal-close" id="linuxModalClose" aria-label="Cerrar">×</button>
+      </div>
+      <p class="linux-modal-desc">Pega este comando en tu terminal o descarga un paquete nativo:</p>
+      <div class="linux-cmd-box">
+        <code>curl -fsSL https://mvp-savyn.github.io/CinemaCord/install.sh | bash</code>
+        <button type="button" class="linux-copy-icon-btn" id="linuxModalCopyBtn" data-copy="curl -fsSL https://mvp-savyn.github.io/CinemaCord/install.sh | bash" title="Copiar comando" aria-label="Copiar comando">
+          <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </button>
+      </div>
+      <div class="linux-pkg-btns">
+        <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Linux.deb" class="linux-pkg-btn">CinemaCord-Linux.deb</a>
+        <a href="https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Linux.rpm" class="linux-pkg-btn">CinemaCord-Linux.rpm</a>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

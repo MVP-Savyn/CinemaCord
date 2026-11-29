@@ -1,0 +1,132 @@
+#!/bin/bash
+set -euo pipefail
+
+# CinemaCord macOS .pkg postinstall (Non-Destructive Vencord/Equicord Add-on)
+CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || echo "${USER:-}")"
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
+    exit 0
+fi
+
+USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+[ -n "$USER_HOME" ] || USER_HOME="/Users/$CONSOLE_USER"
+
+SRC_BUNDLE="/Library/Application Support/CinemaCord/addon-dist"
+USER_DATA="$USER_HOME/Library/Application Support/CinemaCord"
+DEST_BUNDLE="$USER_DATA/addon-dist"
+TARGET_JSON="$USER_DATA/addon-target.json"
+
+mkdir -p "$DEST_BUNDLE"
+cp -Rf "$SRC_BUNDLE/"* "$DEST_BUNDLE/"
+chown -R "$CONSOLE_USER:staff" "$USER_DATA"
+
+DISCORD_APPS=()
+for candidate in \
+    "/Applications/Discord.app" \
+    "/Applications/Discord PTB.app" \
+    "/Applications/Discord Canary.app" \
+    "$USER_HOME/Applications/Discord.app" \
+    "$USER_HOME/Applications/Discord PTB.app" \
+    "$USER_HOME/Applications/Discord Canary.app"; do
+    if [ -d "$candidate/Contents/Resources" ]; then
+        DISCORD_APPS+=("$candidate")
+    fi
+done
+
+detect_patcher() {
+    local app_index="$1"
+    if [ -f "$app_index" ]; then
+        local existing
+        existing="$(grep -oE 'require\("[^"]+"\)' "$app_index" 2>/dev/null | head -n1 | sed -E 's/^require\("([^"]+)"\)$/\1/' || true)"
+        if [ -n "$existing" ] && [[ "$existing" != *"CinemaCord"* ]] && [ -f "$existing" ]; then
+            echo "$existing"
+            return 0
+        fi
+    fi
+    for p in \
+        "$USER_HOME/Library/Application Support/DiscordP2P/bundles/addon-dist/chain-loader.js" \
+        "$USER_HOME/Library/Application Support/Equicord/dist/desktop/patcher.js" \
+        "$USER_HOME/Library/Application Support/Equicord/dist/patcher.js" \
+        "$USER_HOME/Library/Application Support/Vencord/dist/patcher.js" \
+        "$USER_HOME/Library/Application Support/Vencord/dist/desktop/patcher.js"; do
+        if [ -f "$p" ]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PATCHER_PATH=""
+for app in "${DISCORD_APPS[@]:-}"; do
+    if PATCHER_PATH="$(detect_patcher "$app/Contents/Resources/app/index.js")"; then
+        break
+    fi
+done
+
+if [ -n "$PATCHER_PATH" ]; then
+    cat > "$TARGET_JSON" <<EOF
+{
+  "targetPatcher": "$PATCHER_PATH"
+}
+EOF
+    chown "$CONSOLE_USER:staff" "$TARGET_JSON"
+fi
+
+CHAIN_LOADER="$DEST_BUNDLE/chain-loader.js"
+for app in "${DISCORD_APPS[@]:-}"; do
+    RES_DIR="$app/Contents/Resources"
+    APP_DIR="$RES_DIR/app"
+    if [ -f "$RES_DIR/app.asar" ] && [ ! -f "$RES_DIR/_app.asar" ] && [ ! -d "$APP_DIR" ]; then
+        mv "$RES_DIR/app.asar" "$RES_DIR/_app.asar"
+    fi
+    mkdir -p "$APP_DIR"
+    printf '{"name":"discord","main":"index.js"}\n' > "$APP_DIR/package.json"
+    printf 'require("%s");\n' "$CHAIN_LOADER" > "$APP_DIR/index.js"
+done
+
+CONFIG_FILES=(
+    "$USER_HOME/Library/Application Support/Vencord/settings/settings.json"
+    "$USER_HOME/Library/Application Support/Equicord/settings/settings.json"
+)
+
+for cfg in "${CONFIG_FILES[@]}"; do
+    [ -d "$(dirname "$cfg")" ] || continue
+    if command -v osascript >/dev/null 2>&1; then
+        osascript -l JavaScript - "$cfg" <<'JXA' >/dev/null 2>&1 || true
+ObjC.import("Foundation");
+function run(argv) {
+    var p = argv[0];
+    var fm = $.NSFileManager.defaultManager;
+    var data = {};
+    if (fm.fileExistsAtPath(p)) {
+        var ns = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
+        if (ns && ns.js) {
+            try { data = JSON.parse(ns.js.replace(/^\uFEFF/, "")); } catch (e) { data = {}; }
+        }
+    }
+    if (!data.plugins || typeof data.plugins !== "object") data.plugins = {};
+    if (!data.plugins.CinemaCord || typeof data.plugins.CinemaCord !== "object") data.plugins.CinemaCord = {};
+    data.plugins.CinemaCord.enabled = true;
+    var out = JSON.stringify(data, null, 4);
+    $.NSString.alloc.initWithUTF8String(out).writeToFileAtomicallyEncodingError(p, true, $.NSUTF8StringEncoding, null);
+}
+JXA
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$cfg" <<'PY' || true
+import json, os, sys
+p = sys.argv[1]
+data = {}
+if os.path.exists(p):
+    try:
+        with open(p, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+data.setdefault("plugins", {}).setdefault("CinemaCord", {})["enabled"] = True
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=4)
+PY
+    fi
+    chown "$CONSOLE_USER:staff" "$cfg" 2>/dev/null || true
+done
+exit 0
