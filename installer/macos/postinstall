@@ -36,17 +36,64 @@ log_msg() {
 chown "$CONSOLE_USER:staff" "$LOG_FILE" 2>/dev/null || true
 log_msg "Starting postinstall (user=$CONSOLE_USER chosen_mode=$CHOSEN_MODE)"
 
+is_electron_discord_app() {
+    local app_dir="$1"
+    [ -d "$app_dir/Contents/Frameworks/Electron Framework.framework" ] && \
+        ([ -f "$app_dir/Contents/Resources/app.asar" ] || [ -f "$app_dir/Contents/Resources/_app.asar" ])
+}
+
+cleanup_stub_launcher() {
+    local stub_app="$1"
+    [ -d "$stub_app/Contents/Resources" ] || return 0
+    is_electron_discord_app "$stub_app" && return 0
+    if [ -d "$stub_app/Contents/Resources/app" ]; then
+        rm -rf "$stub_app/Contents/Resources/app"
+        log_msg "Cleaned stale Resources/app from stub launcher $stub_app"
+    fi
+    /usr/bin/xattr -cr "$stub_app" >/dev/null 2>&1 || true
+    if ! /usr/bin/codesign --verify --deep --strict "$stub_app" >/dev/null 2>&1; then
+        log_msg "Repairing code signature on stub launcher $stub_app"
+        /usr/bin/codesign --force --deep --preserve-metadata=entitlements --sign - "$stub_app" >/dev/null 2>&1 || \
+            /usr/bin/codesign --force --deep --sign - "$stub_app" >/dev/null 2>&1 || true
+    fi
+}
+
+add_electron_app() {
+    local candidate="$1"
+    [ -d "$candidate/Contents/Resources" ] || return 0
+    is_electron_discord_app "$candidate" || return 0
+    local existing=""
+    for existing in "${DISCORD_APPS[@]:-}"; do
+        [ "$existing" = "$candidate" ] && return 0
+    done
+    DISCORD_APPS+=("$candidate")
+}
+
 DISCORD_APPS=()
 for candidate in \
     "/Applications/Discord.app" \
     "/Applications/Discord PTB.app" \
     "/Applications/Discord Canary.app" \
+    "/Applications/Discord Development.app" \
     "$USER_HOME/Applications/Discord.app" \
     "$USER_HOME/Applications/Discord PTB.app" \
-    "$USER_HOME/Applications/Discord Canary.app"; do
-    if [ -d "$candidate/Contents/Resources" ]; then
-        DISCORD_APPS+=("$candidate")
-    fi
+    "$USER_HOME/Applications/Discord Canary.app" \
+    "$USER_HOME/Applications/Discord Development.app"; do
+    cleanup_stub_launcher "$candidate"
+    add_electron_app "$candidate"
+done
+
+SUPPORT_DISCORD_BASE="$USER_HOME/Library/Application Support"
+for pair in \
+    "discord:Discord.app" \
+    "discordptb:Discord PTB.app" \
+    "discordcanary:Discord Canary.app" \
+    "discorddevelopment:Discord Development.app"; do
+    BRANCH_DIR="${pair%%:*}"
+    APP_BUNDLE_NAME="${pair#*:}"
+    for candidate in "$SUPPORT_DISCORD_BASE/$BRANCH_DIR"/app-*/"$APP_BUNDLE_NAME"; do
+        add_electron_app "$candidate"
+    done
 done
 
 is_usable_patcher() {
@@ -160,16 +207,37 @@ else
     log_msg "ERROR: No targetPatcher resolved!"
 fi
 
-CHAIN_LOADER="$DEST_BUNDLE/chain-loader.js"
+write_app_asar() {
+    local out_asar="$1"
+    /usr/bin/printf '\004\000\000\000d\000\000\000\140\000\000\000Y\000\000\000{\042files\042:{\042package.json\042:{\042size\042:43,\042offset\042:\0420\042},\042index.js\042:{\042size\042:350,\042offset\042:\04243\042}}}\000\000\000{\012\011\042name\042: \042discord\042,\012\011\042main\042: \042index.js\042\012}const fs=require(\042fs\042),os=require(\042os\042),path=require(\042path\042);const p=[path.join(os.homedir(),\042Library\042,\042Application Support\042,\042CinemaCord\042,\042chain-loader.js\042),\042/Library/Application Support/CinemaCord/chain-loader.js\042].find(f=>fs.existsSync(f));if(p)require(p);else{const a=path.join(path.dirname(__dirname),\042_app.asar\042);if(fs.existsSync(a))require(a);}' > "$out_asar"
+}
+
+add_relaunch_target() {
+    local app_name="$1"
+    local fallback="$2"
+    local target="$fallback"
+    if [ -d "/Applications/$app_name.app" ]; then
+        target="/Applications/$app_name.app"
+    elif [ -d "$USER_HOME/Applications/$app_name.app" ]; then
+        target="$USER_HOME/Applications/$app_name.app"
+    fi
+    local existing=""
+    for existing in "${RELAUNCH_APPS[@]:-}"; do
+        [ "$existing" = "$target" ] && return 0
+    done
+    RELAUNCH_APPS+=("$target")
+}
+
 RELAUNCH_APPS=()
 for app in "${DISCORD_APPS[@]:-}"; do
     [ -n "$app" ] || continue
     APP_BASENAME="$(basename "$app" .app)"
-    if pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1; then
-        RELAUNCH_APPS+=("$app")
+    if pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1 || pgrep -x "$APP_BASENAME" >/dev/null 2>&1; then
+        add_relaunch_target "$APP_BASENAME" "$app"
         sudo -u "$CONSOLE_USER" osascript -e "tell application \"$APP_BASENAME\" to quit" >/dev/null 2>&1 || true
         sleep 1
         pkill -f "$app/Contents/MacOS/" >/dev/null 2>&1 || true
+        pkill -x "$APP_BASENAME" >/dev/null 2>&1 || true
     fi
 
     RES_DIR="$app/Contents/Resources"
@@ -181,13 +249,22 @@ for app in "${DISCORD_APPS[@]:-}"; do
             mv -f "$RES_DIR/app.asar" "$RES_DIR/_app.asar"
         fi
     fi
-    [ -f "$RES_DIR/_app.asar" ] && chown "$CONSOLE_USER:staff" "$RES_DIR/_app.asar" 2>/dev/null || true
 
     rm -rf "$APP_DIR"
-    mkdir -p "$APP_DIR"
-    printf '{"name":"discord","main":"index.js"}\n' > "$APP_DIR/package.json"
-    printf 'require("%s");\n' "$CHAIN_LOADER" > "$APP_DIR/index.js"
-    chown -R "$CONSOLE_USER:staff" "$APP_DIR" 2>/dev/null || true
+    write_app_asar "$RES_DIR/app.asar"
+
+    if [ -f "$app/Contents/Info.plist" ]; then
+        /usr/bin/plutil -remove ElectronAsarIntegrity "$app/Contents/Info.plist" >/dev/null 2>&1 || true
+    fi
+
+    /usr/bin/xattr -cr "$app" >/dev/null 2>&1 || true
+    /usr/bin/codesign --force --deep --preserve-metadata=entitlements --sign - "$app" >/dev/null 2>&1 || \
+        /usr/bin/codesign --force --deep --sign - "$app" >/dev/null 2>&1 || true
+
+    case "$app" in
+        "$USER_HOME"/*) chown -R "$CONSOLE_USER:staff" "$app" 2>/dev/null || true ;;
+        *) chown -R "$CONSOLE_USER:staff" "$RES_DIR" "$app/Contents/_CodeSignature" 2>/dev/null || true ;;
+    esac
     log_msg "Patched $app"
 done
 

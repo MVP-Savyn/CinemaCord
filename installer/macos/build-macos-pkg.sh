@@ -7,7 +7,7 @@ set -euo pipefail
 #   - Optional Vencord: installs/patches Vencord + CinemaCord
 #   - Optional Equicord: installs/patches Equicord + CinemaCord
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.1.3}"
+VERSION="${1:-0.1.4}"
 ADDON_DIST="${2:-$ROOT_DIR/release-out/addon-dist}"
 CLIENTS_DIST="${3:-$ROOT_DIR/release-out/clients-dist}"
 OUT_DIR="$ROOT_DIR/release-out/macos"
