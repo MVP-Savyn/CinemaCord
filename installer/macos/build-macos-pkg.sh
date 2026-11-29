@@ -16,6 +16,8 @@ fi
 
 mkdir -p "$OUT_DIR" "$WORK_DIR/root/Library/Application Support/CinemaCord/addon-dist" "$WORK_DIR/scripts" "$WORK_DIR/resources"
 cp -Rf "$ADDON_DIST/"* "$WORK_DIR/root/Library/Application Support/CinemaCord/addon-dist/"
+cp -f "$ROOT_DIR/installer/assets/cinemacord.png" "$WORK_DIR/resources/cinemacord.png"
+cp -f "$ROOT_DIR/installer/assets/cinemacord.icns" "$WORK_DIR/root/Library/Application Support/CinemaCord/cinemacord.icns"
 cp "$ROOT_DIR/installer/macos/postinstall" "$WORK_DIR/scripts/postinstall"
 chmod 755 "$WORK_DIR/scripts/postinstall"
 
@@ -31,6 +33,7 @@ cat > "$WORK_DIR/distribution.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>CinemaCord $VERSION</title>
+  <background file="cinemacord.png" alignment="bottomleft" scaling="none"/>
   <welcome file="welcome.html" mime-type="text/html"/>
   <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
   <domains enable_localSystem="true"/>

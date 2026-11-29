@@ -16,10 +16,26 @@ fi
 
 mkdir -p "$OUT_DIR"
 DEB_ROOT="$WORK_DIR/deb"
-mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/share/cinemacord/addon-dist" "$DEB_ROOT/usr/bin"
+mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/share/cinemacord/addon-dist" "$DEB_ROOT/usr/bin" \
+    "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
+    "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+    "$DEB_ROOT/usr/share/applications"
 cp -f "$ADDON_DIST/"* "$DEB_ROOT/usr/share/cinemacord/addon-dist/"
+cp -f "$ROOT_DIR/installer/assets/cinemacord.svg" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/cinemacord.svg"
+cp -f "$ROOT_DIR/installer/assets/cinemacord.png" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/cinemacord.png"
 cp -f "$ROOT_DIR/installer/linux/install.sh" "$DEB_ROOT/usr/bin/cinemacord-install"
 chmod 755 "$DEB_ROOT/usr/bin/cinemacord-install"
+
+cat > "$DEB_ROOT/usr/share/applications/cinemacord.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=CinemaCord
+Comment=Modo Cine integrado en llamadas de voz de Discord con Stremio
+Exec=/usr/bin/cinemacord-install
+Icon=cinemacord
+Terminal=false
+Categories=AudioVideo;Network;
+EOF
 
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: cinemacord
@@ -75,6 +91,9 @@ cp -a usr %{buildroot}/
 %files
 /usr/share/cinemacord/addon-dist/*
 /usr/bin/cinemacord-install
+/usr/share/icons/hicolor/scalable/apps/cinemacord.svg
+/usr/share/icons/hicolor/256x256/apps/cinemacord.png
+/usr/share/applications/cinemacord.desktop
 
 %post
 if [ -n "\${SUDO_USER:-}" ] && [ "\${SUDO_USER}" != "root" ]; then

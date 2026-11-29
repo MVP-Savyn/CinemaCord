@@ -154,6 +154,10 @@ try {
 
 fs.copyFileSync(path.join(__dirname, "chain-loader.js"), path.join(outDir, "chain-loader.js"));
 fs.copyFileSync(path.join(__dirname, "addon-preload.js"), path.join(outDir, "addon-preload.js"));
+for (const iconName of ["cinemacord.png", "cinemacord.ico", "cinemacord.svg"]) {
+    const iconSrc = path.join(rootDir, "installer", "assets", iconName);
+    if (fs.existsSync(iconSrc)) fs.copyFileSync(iconSrc, path.join(outDir, iconName));
+}
 
 for (const f of fs.readdirSync(outDir)) {
     const sz = fs.statSync(path.join(outDir, f)).size;

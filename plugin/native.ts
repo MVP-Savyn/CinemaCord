@@ -1135,6 +1135,13 @@ export async function openExternalStremioWindow(
 
     closingForStartedPlayback = false;
     const preloadPath = (globalThis as { __CINEMACORD_PRELOAD_PATH__?: string; }).__CINEMACORD_PRELOAD_PATH__;
+    const iconFile = process.platform === "win32" ? "cinemacord.ico" : "cinemacord.png";
+    const iconPath = [
+        path.join(__dirname, iconFile),
+        path.join(__dirname, "cinemacord.png"),
+        path.join(process.cwd(), "installer", "assets", iconFile),
+        path.join(process.cwd(), "installer", "assets", "cinemacord.png")
+    ].find(p => fs.existsSync(p));
     externalStremioWin = new BrowserWindow({
         width: 1180,
         height: 760,
@@ -1142,6 +1149,7 @@ export async function openExternalStremioWindow(
         minHeight: 560,
         backgroundColor: "#0e0b1a",
         autoHideMenuBar: true,
+        icon: iconPath,
         title: "Stremio · CinemaCord",
         webPreferences: {
             preload: preloadPath || undefined,

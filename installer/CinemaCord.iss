@@ -3,7 +3,7 @@
 
 #define MyAppName "CinemaCord"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 #define MyAppPublisher "SavinCord"
 #define MyAppURL "https://github.com/MVP-Savyn/CinemaCord"
@@ -25,6 +25,8 @@ OutputBaseFilename=CinemaCord-Installer
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=assets\cinemacord.ico
+UninstallDisplayIcon={app}\cinemacord.ico
 CloseApplications=no
 RestartIfNeededByRun=no
 ArchitecturesAllowed=x64compatible
@@ -40,6 +42,7 @@ spanish.WelcomeLabel2=Modo Cine integrado en llamadas de voz de Discord impulsad
 
 [Files]
 Source: "..\release-out\addon-dist\*"; DestDir: "{app}\addon-dist"; Flags: ignoreversion recursesubdirs
+Source: "assets\cinemacord.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "windows\install-addon.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Run]
