@@ -1,10 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    CinemaCord Non-Destructive Add-on Injector / Uninstaller for Windows (Vencord & Equicord)
-    IMPORTANT: Always writes UTF-8 WITHOUT BOM so Electron/Vencord JSON.parse() never breaks!
+    CinemaCord Non-Destructive Add-on & Client Installer / Uninstaller for Windows (Vencord & Equicord)
+    IMPORTANT: Always writes UTF-8 WITHOUT BOM so Electron/Vencord/Equicord JSON.parse() never breaks!
 #>
 param(
     [string]$BundleDir = "$env:LOCALAPPDATA\CinemaCord\addon-dist",
+    [string]$ClientsDir = "$env:LOCALAPPDATA\CinemaCord\clients",
+    [ValidateSet("auto", "vencord", "equicord", "existing")]
+    [string]$Mode = "auto",
     [switch]$Uninstall,
     [switch]$RestartDiscord
 )
@@ -15,6 +18,7 @@ $DataDir = Join-Path $env:LOCALAPPDATA "CinemaCord"
 $InstalledBundleDir = Join-Path $DataDir "addon-dist"
 $TargetJson = Join-Path $DataDir "addon-target.json"
 $ChainLoader = Join-Path $InstalledBundleDir "chain-loader.js"
+$DiscordFlavors = @("Discord", "DiscordPTB", "DiscordCanary")
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
     $dir = Split-Path -Parent $Path
@@ -24,16 +28,32 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8NoBom)
 }
 
+function Read-TargetConfig {
+    if (-not (Test-Path $TargetJson)) { return $null }
+    try {
+        $raw = [System.IO.File]::ReadAllText($TargetJson, $Utf8NoBom).TrimStart([char]0xFEFF)
+        return ($raw | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
 function Find-DiscordResources {
     $found = @()
-    foreach ($variant in @("Discord", "DiscordPTB", "DiscordCanary")) {
+    foreach ($variant in $DiscordFlavors) {
         $base = Join-Path $env:LOCALAPPDATA $variant
         if (-not (Test-Path $base)) { continue }
         $appDirs = Get-ChildItem -Path $base -Directory -Filter "app-*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending
         foreach ($d in $appDirs) {
             $res = Join-Path $d.FullName "resources"
             if (Test-Path $res) {
-                $found += $res
+                $found += [pscustomobject]@{
+                    Flavor = $variant
+                    RootDir = $base
+                    ResourcesDir = $res
+                    UpdateExe = (Join-Path $base "Update.exe")
+                    ExeName = "$variant.exe"
+                }
                 break
             }
         }
@@ -41,19 +61,40 @@ function Find-DiscordResources {
     return $found
 }
 
-function Detect-ExistingPatcher([string[]]$ResourcesDirs) {
-    foreach ($res in $ResourcesDirs) {
-        $idx = Join-Path $res "app\index.js"
-        if (Test-Path $idx) {
-            $content = Get-Content -Raw $idx -ErrorAction SilentlyContinue
-            if ($content -match 'require\("([^"]+)"\)') {
-                $p = $Matches[1] -replace '\\\\', '\'
-                if ($p -and ($p -notmatch "CinemaCord") -and (Test-Path $p)) {
-                    return $p
-                }
+function Extract-RequireFromFile([string]$Path) {
+    if (-not (Test-Path $Path)) { return $null }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        # Only inspect small injector shims (< 512 KB) to avoid scanning original Discord app.asar
+        if ($bytes.Length -gt 524288) { return $null }
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        if ($text -match 'require\(\s*["'']([^"'']+)["'']\s*\)') {
+            $p = $Matches[1] -replace '\\\\', '\'
+            if ($p -and ($p -notmatch "CinemaCord") -and (Test-Path $p)) {
+                return $p
             }
         }
+    } catch {}
+    return $null
+}
+
+function Detect-ExistingPatcher([object[]]$DiscordInstalls) {
+    foreach ($inst in $DiscordInstalls) {
+        $res = $inst.ResourcesDir
+        foreach ($shim in @((Join-Path $res "app\index.js"), (Join-Path $res "app.asar"))) {
+            $p = Extract-RequireFromFile $shim
+            if ($p) { return $p }
+        }
     }
+
+    $saved = Read-TargetConfig
+    if ($saved -and $saved.targetPatcher) {
+        $tp = [string]$saved.targetPatcher
+        if ($tp -and ($tp -notmatch "CinemaCord") -and (Test-Path $tp)) {
+            return $tp
+        }
+    }
+
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA "DiscordP2P\bundles\addon-dist\chain-loader.js"),
         (Join-Path $env:APPDATA "Equicord\dist\desktop\patcher.js"),
@@ -67,59 +108,59 @@ function Detect-ExistingPatcher([string[]]$ResourcesDirs) {
     return $null
 }
 
-$resources = Find-DiscordResources
+function Unpack-AsarCoreFiles([byte[]]$AsarBytes, [string]$DestDir) {
+    if ($AsarBytes.Length -lt 16) { throw "Archivo ASAR inválido" }
+    $headerTotalSize = [BitConverter]::ToUInt32($AsarBytes, 4)
+    $jsonSize = [BitConverter]::ToUInt32($AsarBytes, 12)
+    $headerJson = [System.Text.Encoding]::UTF8.GetString($AsarBytes, 16, [int]$jsonSize)
+    $header = $headerJson | ConvertFrom-Json
+    $dataBase = 8 + [int64]$headerTotalSize
+    $keep = @("package.json", "patcher.js", "patcher.js.LEGAL.txt", "preload.js", "renderer.js", "renderer.js.LEGAL.txt", "renderer.css")
 
-if ($Uninstall) {
-    $origPatcher = $null
-    if (Test-Path $TargetJson) {
-        try { $origPatcher = (Get-Content -Raw $TargetJson | ConvertFrom-Json).targetPatcher } catch {}
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    foreach ($name in $keep) {
+        $prop = $header.files.PSObject.Properties[$name]
+        if (-not $prop) { continue }
+        $entry = $prop.Value
+        $offset = $dataBase + [int64]$entry.offset
+        $size = [int]$entry.size
+        $outBytes = New-Object byte[] $size
+        [Array]::Copy($AsarBytes, $offset, $outBytes, 0, $size)
+        [System.IO.File]::WriteAllBytes((Join-Path $DestDir $name), $outBytes)
     }
-    foreach ($res in $resources) {
-        $appAsar = Join-Path $res "app.asar"
-        $origAsar = Join-Path $res "_app.asar"
-        if (Test-Path $origAsar) {
-            if ($origPatcher -and (Test-Path $origPatcher)) {
-                $pkgBytes = $Utf8NoBom.GetBytes('{"name":"discord","main":"index.js"}')
-                $escaped = $origPatcher.Replace("\", "\\")
-                $idxBytes = $Utf8NoBom.GetBytes("require(`"$escaped`");`n")
-                $headerJson = "{`"files`":{`"package.json`":{`"size`":$($pkgBytes.Length),`"offset`":`"0`"},`"index.js`":{`"size`":$($idxBytes.Length),`"offset`":`"$($pkgBytes.Length)`"}}}"
-                $jsonBytes = $Utf8NoBom.GetBytes($headerJson)
-                $pad = (4 - ($jsonBytes.Length % 4)) % 4
-                $headerDataSize = $jsonBytes.Length + $pad
-                $headerObjSize = $headerDataSize + 4
-                $headerTotalSize = $headerObjSize + 4
-                $ms = New-Object System.IO.MemoryStream
-                $bw = New-Object System.IO.BinaryWriter($ms)
-                $bw.Write([uint32]4); $bw.Write([uint32]$headerTotalSize); $bw.Write([uint32]$headerObjSize); $bw.Write([uint32]$jsonBytes.Length)
-                $bw.Write($jsonBytes); for ($i = 0; $i -lt $pad; $i++) { $bw.Write([byte]0) }
-                $bw.Write($pkgBytes); $bw.Write($idxBytes); $bw.Flush()
-                [System.IO.File]::WriteAllBytes($appAsar, $ms.ToArray())
-                $bw.Dispose(); $ms.Dispose()
-            } else {
-                Remove-Item -Force $appAsar -ErrorAction SilentlyContinue
-                Move-Item -Force $origAsar $appAsar
-            }
+}
+
+function Install-ClientDist([ValidateSet("Vencord", "Equicord")][string]$ClientName) {
+    $sub = if ($ClientName -eq "Equicord") { "equicord-dist" } else { "vencord-dist" }
+    $srcDist = Join-Path $ClientsDir $sub
+    $destDist = Join-Path $env:APPDATA "$ClientName\dist"
+    New-Item -ItemType Directory -Force -Path $destDist | Out-Null
+
+    if (Test-Path (Join-Path $srcDist "patcher.js")) {
+        Copy-Item -Path (Join-Path $srcDist "*") -Destination $destDist -Force
+        Write-Host "[CinemaCord] $ClientName instalado/actualizado en $destDist desde paquete offline."
+    } elseif (-not (Test-Path (Join-Path $destDist "patcher.js"))) {
+        $url = if ($ClientName -eq "Equicord") {
+            "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
+        } else {
+            "https://github.com/Vendicated/Vencord/releases/latest/download/desktop.asar"
         }
+        Write-Host "[CinemaCord] Descargando $ClientName oficial desde GitHub..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add("User-Agent", "CinemaCord-Installer/1.0")
+        $asarBytes = $wc.DownloadData($url)
+        Unpack-AsarCoreFiles $asarBytes $destDist
+        Write-Host "[CinemaCord] $ClientName descargado y extraído en $destDist."
+    } else {
+        Write-Host "[CinemaCord] Usando $ClientName existente en $destDist."
     }
-    Remove-Item -Force $TargetJson -ErrorAction SilentlyContinue
-    Write-Host "[CinemaCord] Desinstalado correctamente."
-    exit 0
-}
 
-$srcChain = Join-Path $BundleDir "chain-loader.js"
-if (-not (Test-Path $srcChain)) {
-    throw "No se encontró chain-loader.js en $BundleDir"
-}
-
-New-Item -ItemType Directory -Force -Path $InstalledBundleDir | Out-Null
-if ((Resolve-Path $BundleDir).Path.TrimEnd("\") -ne (Resolve-Path $InstalledBundleDir).Path.TrimEnd("\")) {
-    Copy-Item -Path (Join-Path $BundleDir "*") -Destination $InstalledBundleDir -Recurse -Force
-}
-$patcher = Detect-ExistingPatcher $resources
-if ($patcher) {
-    $targetObj = @{ targetPatcher = $patcher } | ConvertTo-Json
-    Write-Utf8NoBom $TargetJson $targetObj
-    Write-Host "[CinemaCord] Cliente anterior detectado y conservado: $patcher"
+    $patcher = Join-Path $destDist "patcher.js"
+    if (-not (Test-Path $patcher)) {
+        throw "No se pudo preparar $patcher para $ClientName."
+    }
+    return $patcher
 }
 
 function Write-InjectorAsar([string]$AsarPath, [string]$TargetJsPath) {
@@ -150,7 +191,106 @@ function Write-InjectorAsar([string]$AsarPath, [string]$TargetJsPath) {
     $ms.Dispose()
 }
 
-foreach ($res in $resources) {
+function Enable-PluginInSettings([string]$CfgPath, [bool]$CreateIfMissing) {
+    if (-not (Test-Path $CfgPath)) {
+        if (-not $CreateIfMissing) { return }
+        $minimal = @{
+            plugins = @{
+                CinemaCord = @{ enabled = $true }
+            }
+        } | ConvertTo-Json -Depth 10
+        Write-Utf8NoBom $CfgPath $minimal
+        return
+    }
+    try {
+        $raw = [System.IO.File]::ReadAllText($CfgPath, $Utf8NoBom).TrimStart([char]0xFEFF)
+        $json = $raw | ConvertFrom-Json
+        if (-not $json.plugins) {
+            $json | Add-Member -NotePropertyName plugins -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        if (-not $json.plugins.CinemaCord) {
+            $json.plugins | Add-Member -NotePropertyName CinemaCord -NotePropertyValue ([pscustomobject]@{ enabled = $true }) -Force
+        } else {
+            $json.plugins.CinemaCord.enabled = $true
+        }
+        Write-Utf8NoBom $CfgPath ($json | ConvertTo-Json -Depth 20)
+    } catch {
+        Write-Warning "[CinemaCord] No se pudo actualizar $CfgPath (se dejó intacto): $_"
+    }
+}
+
+$discordInstalls = Find-DiscordResources
+
+if ($Uninstall) {
+    $savedCfg = Read-TargetConfig
+    $origPatcher = if ($savedCfg -and $savedCfg.targetPatcher) { [string]$savedCfg.targetPatcher } else { $null }
+    foreach ($inst in $discordInstalls) {
+        $res = $inst.ResourcesDir
+        $appAsar = Join-Path $res "app.asar"
+        $origAsar = Join-Path $res "_app.asar"
+        if (Test-Path $origAsar) {
+            if ($origPatcher -and ($origPatcher -notmatch "CinemaCord") -and (Test-Path $origPatcher)) {
+                Write-InjectorAsar $appAsar $origPatcher
+            } else {
+                Remove-Item -Force $appAsar -ErrorAction SilentlyContinue
+                Move-Item -Force $origAsar $appAsar
+            }
+        }
+    }
+    Remove-Item -Force $TargetJson -ErrorAction SilentlyContinue
+    Write-Host "[CinemaCord] Desinstalado correctamente."
+    exit 0
+}
+
+$srcChain = Join-Path $BundleDir "chain-loader.js"
+if (-not (Test-Path $srcChain)) {
+    throw "No se encontró chain-loader.js en $BundleDir"
+}
+
+New-Item -ItemType Directory -Force -Path $InstalledBundleDir | Out-Null
+if ((Resolve-Path $BundleDir).Path.TrimEnd("\") -ne (Resolve-Path $InstalledBundleDir).Path.TrimEnd("\")) {
+    Copy-Item -Path (Join-Path $BundleDir "*") -Destination $InstalledBundleDir -Recurse -Force
+}
+
+$resolvedMode = $Mode
+if ($resolvedMode -eq "auto") {
+    $savedCfg = Read-TargetConfig
+    if ($savedCfg -and $savedCfg.mode -and @("vencord", "equicord", "existing") -contains $savedCfg.mode) {
+        $resolvedMode = [string]$savedCfg.mode
+    } elseif (Detect-ExistingPatcher $discordInstalls) {
+        $resolvedMode = "existing"
+    } else {
+        $resolvedMode = "vencord"
+    }
+}
+
+$patcher = $null
+switch ($resolvedMode) {
+    "vencord" {
+        $patcher = Install-ClientDist "Vencord"
+    }
+    "equicord" {
+        $patcher = Install-ClientDist "Equicord"
+    }
+    "existing" {
+        $patcher = Detect-ExistingPatcher $discordInstalls
+        if (-not $patcher) {
+            throw "No se detectó Vencord, Equicord ni DiscordP2P instalado. Elige el modo Vencord o Equicord."
+        }
+    }
+}
+
+if ($patcher) {
+    $targetObj = @{
+        targetPatcher = $patcher
+        mode = $resolvedMode
+    } | ConvertTo-Json
+    Write-Utf8NoBom $TargetJson $targetObj
+    Write-Host "[CinemaCord] Modo '$resolvedMode' activo -> base: $patcher"
+}
+
+foreach ($inst in $discordInstalls) {
+    $res = $inst.ResourcesDir
     $appAsar = Join-Path $res "app.asar"
     $origAsar = Join-Path $res "_app.asar"
     $appDir = Join-Path $res "app"
@@ -165,36 +305,36 @@ foreach ($res in $resources) {
 }
 
 # Enable CinemaCord in Vencord & Equicord settings.json WITHOUT corrupting existing settings or writing a BOM
-foreach ($cfgPath in @(
-    (Join-Path $env:APPDATA "Vencord\settings\settings.json"),
-    (Join-Path $env:APPDATA "Equicord\settings\settings.json")
-)) {
-    if (-not (Test-Path $cfgPath)) { continue }
-    try {
-        $raw = [System.IO.File]::ReadAllText($cfgPath, $Utf8NoBom).TrimStart([char]0xFEFF)
-        $json = $raw | ConvertFrom-Json
-        if (-not $json.plugins) { $json | Add-Member -NotePropertyName plugins -NotePropertyValue ([pscustomobject]@{}) -Force }
-        if (-not $json.plugins.CinemaCord) {
-            $json.plugins | Add-Member -NotePropertyName CinemaCord -NotePropertyValue ([pscustomobject]@{ enabled = $true }) -Force
-        } else {
-            $json.plugins.CinemaCord.enabled = $true
-        }
-        Write-Utf8NoBom $cfgPath ($json | ConvertTo-Json -Depth 20)
-    } catch {
-        Write-Warning "[CinemaCord] No se pudo actualizar $cfgPath (se dejó intacto): $_"
-    }
-}
+Enable-PluginInSettings (Join-Path $env:APPDATA "Vencord\settings\settings.json") ($resolvedMode -eq "vencord")
+Enable-PluginInSettings (Join-Path $env:APPDATA "Equicord\settings\settings.json") ($resolvedMode -eq "equicord")
 
 if ($RestartDiscord) {
-    $running = Get-Process -Name "Discord" -ErrorAction SilentlyContinue
-    if ($running) {
-        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $runningFlavors = @()
+    foreach ($flavor in $DiscordFlavors) {
+        $procs = Get-Process -Name $flavor -ErrorAction SilentlyContinue
+        if ($procs) {
+            $runningFlavors += $flavor
+            $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($runningFlavors.Count -gt 0) {
         Start-Sleep -Milliseconds 1200
     }
-    $updateExe = Join-Path $env:LOCALAPPDATA "Discord\Update.exe"
-    if (Test-Path $updateExe) {
-        Start-Process -FilePath $updateExe -ArgumentList "--processStart", "Discord.exe"
+    $launched = $false
+    foreach ($inst in $discordInstalls) {
+        if (($runningFlavors.Count -eq 0 -and $inst.Flavor -eq "Discord") -or ($runningFlavors -contains $inst.Flavor)) {
+            if (Test-Path $inst.UpdateExe) {
+                Start-Process -FilePath $inst.UpdateExe -ArgumentList "--processStart", $inst.ExeName
+                $launched = $true
+            }
+        }
+    }
+    if (-not $launched -and $discordInstalls.Count -gt 0) {
+        $first = $discordInstalls[0]
+        if (Test-Path $first.UpdateExe) {
+            Start-Process -FilePath $first.UpdateExe -ArgumentList "--processStart", $first.ExeName
+        }
     }
 }
 
-Write-Host "[CinemaCord] Instalación completada sin BOM."
+Write-Host "[CinemaCord] Instalación ($resolvedMode) completada sin BOM."

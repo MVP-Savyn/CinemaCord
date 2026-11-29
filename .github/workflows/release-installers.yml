@@ -46,6 +46,8 @@ jobs:
         with:
           name: addon-dist
           path: release-out
+      - name: Fetch official Vencord & Equicord desktop bundles
+        run: node addon/fetch-clients.mjs
       - name: Build Windows Installer (.exe) with Inno Setup 6
         shell: pwsh
         run: |
@@ -72,12 +74,14 @@ jobs:
         with:
           name: addon-dist
           path: release-out
+      - name: Fetch official Vencord & Equicord desktop bundles
+        run: node addon/fetch-clients.mjs
       - name: Build macOS .pkg Installer
         run: |
           VER="${GITHUB_REF_NAME#v}"
           VER="${VER:-${{ github.event.inputs.version || '0.1.0' }}}"
           chmod +x installer/macos/build-macos-pkg.sh installer/macos/postinstall
-          ./installer/macos/build-macos-pkg.sh "$VER" "release-out/addon-dist"
+          ./installer/macos/build-macos-pkg.sh "$VER" "release-out/addon-dist" "release-out/clients-dist"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-installer

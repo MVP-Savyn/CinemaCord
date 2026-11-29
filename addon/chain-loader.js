@@ -258,9 +258,10 @@ if (targetPatcher) {
     setupCinemaCordHooks();
     require(targetPatcher);
 } else {
-    const injectorPath = require.main.filename;
-    const asarName = require.main.path.endsWith("app.asar") ? "_app.asar" : "app.asar";
-    const asarPath = path.join(path.dirname(injectorPath), "..", asarName);
+    const resourcesDir = path.dirname(require.main.path);
+    const asarPath = ["_app.asar", "app.asar"]
+        .map(name => path.join(resourcesDir, name))
+        .find(p => fs.existsSync(p)) || path.join(resourcesDir, "_app.asar");
     const discordPkg = require(path.join(asarPath, "package.json"));
     require.main.filename = path.join(asarPath, discordPkg.main);
     app.setAppPath(asarPath);

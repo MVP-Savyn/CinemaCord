@@ -1,7 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-# CinemaCord macOS .pkg postinstall (Non-Destructive Vencord/Equicord Add-on)
+# CinemaCord macOS .pkg postinstall (Auto-detect + Vencord / Equicord / Plugin-Only)
+MODE_FLAG="/Library/Application Support/CinemaCord/.chosen-mode"
+CHOSEN_MODE="auto"
+if [ -f "$MODE_FLAG" ]; then
+    CHOSEN_MODE="$(tr -d '[:space:]' < "$MODE_FLAG" | tr '[:upper:]' '[:lower:]')"
+    rm -f "$MODE_FLAG"
+fi
+
 CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || echo "${USER:-}")"
 if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
     exit 0
@@ -10,7 +17,9 @@ fi
 USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
 [ -n "$USER_HOME" ] || USER_HOME="/Users/$CONSOLE_USER"
 
-SRC_BUNDLE="/Library/Application Support/CinemaCord/addon-dist"
+SYS_DIR="/Library/Application Support/CinemaCord"
+SRC_BUNDLE="$SYS_DIR/addon-dist"
+CLIENTS_DIR="$SYS_DIR/clients"
 USER_DATA="$USER_HOME/Library/Application Support/CinemaCord"
 DEST_BUNDLE="$USER_DATA/addon-dist"
 TARGET_JSON="$USER_DATA/addon-target.json"
@@ -42,6 +51,14 @@ detect_patcher() {
             return 0
         fi
     fi
+    if [ -f "$TARGET_JSON" ] && command -v python3 >/dev/null 2>&1; then
+        local saved
+        saved="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8-sig")); print(d.get("targetPatcher",""))' "$TARGET_JSON" 2>/dev/null || true)"
+        if [ -n "$saved" ] && [[ "$saved" != *"CinemaCord"* ]] && [ -f "$saved" ]; then
+            echo "$saved"
+            return 0
+        fi
+    fi
     for p in \
         "$USER_HOME/Library/Application Support/DiscordP2P/bundles/addon-dist/chain-loader.js" \
         "$USER_HOME/Library/Application Support/Equicord/dist/desktop/patcher.js" \
@@ -56,41 +73,96 @@ detect_patcher() {
     return 1
 }
 
-PATCHER_PATH=""
-for app in "${DISCORD_APPS[@]:-}"; do
-    if PATCHER_PATH="$(detect_patcher "$app/Contents/Resources/app/index.js")"; then
-        break
+install_client_dist() {
+    local client_name="$1" # Vencord or Equicord
+    local sub="vencord-dist"
+    [ "$client_name" = "Equicord" ] && sub="equicord-dist"
+
+    local src_dist="$CLIENTS_DIR/$sub"
+    local client_base="$USER_HOME/Library/Application Support/$client_name"
+    local dest_dist="$client_base/dist"
+
+    mkdir -p "$dest_dist"
+    if [ -f "$src_dist/patcher.js" ]; then
+        cp -Rf "$src_dist/"* "$dest_dist/"
+    elif [ ! -f "$dest_dist/patcher.js" ]; then
+        return 1
     fi
-done
+    chown -R "$CONSOLE_USER:staff" "$client_base"
+    echo "$dest_dist/patcher.js"
+    return 0
+}
+
+PATCHER_PATH=""
+RESOLVED_MODE="$CHOSEN_MODE"
+
+if [ "$CHOSEN_MODE" = "vencord" ]; then
+    PATCHER_PATH="$(install_client_dist Vencord || true)"
+elif [ "$CHOSEN_MODE" = "equicord" ]; then
+    PATCHER_PATH="$(install_client_dist Equicord || true)"
+else
+    for app in "${DISCORD_APPS[@]:-}"; do
+        if PATCHER_PATH="$(detect_patcher "$app/Contents/Resources/app/index.js")"; then
+            RESOLVED_MODE="existing"
+            break
+        fi
+    done
+    if [ -z "$PATCHER_PATH" ]; then
+        if PATCHER_PATH="$(detect_patcher "")"; then
+            RESOLVED_MODE="existing"
+        fi
+    fi
+    # Auto-install official Vencord when Discord is clean / unmodded
+    if [ -z "$PATCHER_PATH" ]; then
+        PATCHER_PATH="$(install_client_dist Vencord || true)"
+        RESOLVED_MODE="vencord"
+    fi
+fi
 
 if [ -n "$PATCHER_PATH" ]; then
     cat > "$TARGET_JSON" <<EOF
 {
-  "targetPatcher": "$PATCHER_PATH"
+  "targetPatcher": "$PATCHER_PATH",
+  "mode": "$RESOLVED_MODE"
 }
 EOF
     chown "$CONSOLE_USER:staff" "$TARGET_JSON"
 fi
 
 CHAIN_LOADER="$DEST_BUNDLE/chain-loader.js"
+RELAUNCH_APPS=()
 for app in "${DISCORD_APPS[@]:-}"; do
+    [ -n "$app" ] || continue
+    APP_BASENAME="$(basename "$app" .app)"
+    if pgrep -x "$APP_BASENAME" >/dev/null 2>&1; then
+        RELAUNCH_APPS+=("$app")
+        pkill -x "$APP_BASENAME" >/dev/null 2>&1 || true
+    fi
+
     RES_DIR="$app/Contents/Resources"
     APP_DIR="$RES_DIR/app"
-    if [ -f "$RES_DIR/app.asar" ] && [ ! -f "$RES_DIR/_app.asar" ] && [ ! -d "$APP_DIR" ]; then
-        mv "$RES_DIR/app.asar" "$RES_DIR/_app.asar"
+
+    if [ -f "$RES_DIR/app.asar" ]; then
+        ASAR_SIZE="$(stat -f '%z' "$RES_DIR/app.asar" 2>/dev/null || echo 0)"
+        if [ ! -f "$RES_DIR/_app.asar" ] || [ "$ASAR_SIZE" -gt 524288 ]; then
+            mv -f "$RES_DIR/app.asar" "$RES_DIR/_app.asar"
+        fi
     fi
+    [ -f "$RES_DIR/_app.asar" ] && chown "$CONSOLE_USER:staff" "$RES_DIR/_app.asar" 2>/dev/null || true
+
     mkdir -p "$APP_DIR"
     printf '{"name":"discord","main":"index.js"}\n' > "$APP_DIR/package.json"
     printf 'require("%s");\n' "$CHAIN_LOADER" > "$APP_DIR/index.js"
+    chown -R "$CONSOLE_USER:staff" "$APP_DIR" 2>/dev/null || true
 done
 
-CONFIG_FILES=(
-    "$USER_HOME/Library/Application Support/Vencord/settings/settings.json"
-    "$USER_HOME/Library/Application Support/Equicord/settings/settings.json"
-)
-
-for cfg in "${CONFIG_FILES[@]}"; do
-    [ -d "$(dirname "$cfg")" ] || continue
+enable_plugin_settings() {
+    local cfg="$1"
+    local create_if_missing="$2"
+    if [ ! -f "$cfg" ] && [ "$create_if_missing" != "1" ]; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$cfg")"
     if command -v osascript >/dev/null 2>&1; then
         osascript -l JavaScript - "$cfg" <<'JXA' >/dev/null 2>&1 || true
 ObjC.import("Foundation");
@@ -127,6 +199,19 @@ with open(p, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=4)
 PY
     fi
-    chown "$CONSOLE_USER:staff" "$cfg" 2>/dev/null || true
-done
+    chown -R "$CONSOLE_USER:staff" "$(dirname "$(dirname "$cfg")")" 2>/dev/null || true
+}
+
+CREATE_VC=0; [ "$RESOLVED_MODE" = "vencord" ] && CREATE_VC=1
+CREATE_EC=0; [ "$RESOLVED_MODE" = "equicord" ] && CREATE_EC=1
+enable_plugin_settings "$USER_HOME/Library/Application Support/Vencord/settings/settings.json" "$CREATE_VC"
+enable_plugin_settings "$USER_HOME/Library/Application Support/Equicord/settings/settings.json" "$CREATE_EC"
+
+if [ -n "${RELAUNCH_APPS[*]:-}" ]; then
+    sleep 1
+    for app in "${RELAUNCH_APPS[@]}"; do
+        sudo -u "$CONSOLE_USER" open "$app" >/dev/null 2>&1 || true
+    done
+fi
+
 exit 0
