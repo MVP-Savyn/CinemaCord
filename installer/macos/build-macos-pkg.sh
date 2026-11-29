@@ -7,7 +7,7 @@ set -euo pipefail
 #   - Optional Vencord: installs/patches Vencord + CinemaCord
 #   - Optional Equicord: installs/patches Equicord + CinemaCord
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.1.2}"
+VERSION="${1:-0.1.3}"
 ADDON_DIST="${2:-$ROOT_DIR/release-out/addon-dist}"
 CLIENTS_DIST="${3:-$ROOT_DIR/release-out/clients-dist}"
 OUT_DIR="$ROOT_DIR/release-out/macos"
@@ -18,24 +18,23 @@ if [ ! -f "$ADDON_DIST/addon-native.cjs" ]; then
     echo "Error: addon-dist not found at $ADDON_DIST. Run 'npm run build:addon' first." >&2
     exit 1
 fi
-if [ ! -f "$CLIENTS_DIST/vencord-dist/patcher.js" ] || [ ! -f "$CLIENTS_DIST/equicord-dist/patcher.js" ]; then
-    echo "Error: clients-dist not found at $CLIENTS_DIST. Run 'node addon/fetch-clients.mjs' first." >&2
+if [ ! -f "$CLIENTS_DIST/vencord.asar" ] || [ ! -f "$CLIENTS_DIST/equicord.asar" ]; then
+    echo "Error: clients-dist/*.asar not found at $CLIENTS_DIST. Run 'node addon/fetch-clients.mjs' first." >&2
     exit 1
 fi
 
 mkdir -p \
     "$OUT_DIR" \
     "$WORK_DIR/core-root/Library/Application Support/CinemaCord/addon-dist" \
-    "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/vencord-dist" \
-    "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/equicord-dist" \
+    "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients" \
     "$WORK_DIR/core-scripts" \
     "$WORK_DIR/vencord-root/Library/Application Support/CinemaCord" \
     "$WORK_DIR/equicord-root/Library/Application Support/CinemaCord" \
     "$WORK_DIR/resources"
 
 cp -Rf "$ADDON_DIST/"* "$WORK_DIR/core-root/Library/Application Support/CinemaCord/addon-dist/"
-cp -Rf "$CLIENTS_DIST/vencord-dist/"* "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/vencord-dist/"
-cp -Rf "$CLIENTS_DIST/equicord-dist/"* "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/equicord-dist/"
+cp -f "$CLIENTS_DIST/vencord.asar" "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/vencord.asar"
+cp -f "$CLIENTS_DIST/equicord.asar" "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/equicord.asar"
 cp -f "$ROOT_DIR/installer/assets/cinemacord.icns" "$WORK_DIR/core-root/Library/Application Support/CinemaCord/cinemacord.icns"
 cp -f "$ROOT_DIR/installer/assets/cinemacord.png" "$WORK_DIR/resources/cinemacord.png"
 cp "$ROOT_DIR/installer/macos/postinstall" "$WORK_DIR/core-scripts/postinstall"
@@ -109,8 +108,8 @@ cat > "$WORK_DIR/distribution.xml" <<EOF
 </installer-gui-script>
 EOF
 
-pkgbuild --root "$WORK_DIR/vencord-root" --identifier "dev.savincord.cinemacord.vencord" --version "$VERSION" "$WORK_DIR/mode-vencord.pkg"
-pkgbuild --root "$WORK_DIR/equicord-root" --identifier "dev.savincord.cinemacord.equicord" --version "$VERSION" "$WORK_DIR/mode-equicord.pkg"
-pkgbuild --root "$WORK_DIR/core-root" --scripts "$WORK_DIR/core-scripts" --identifier "dev.savincord.cinemacord.core" --version "$VERSION" "$WORK_DIR/core.pkg"
+pkgbuild --root "$WORK_DIR/vencord-root" --install-location "/" --identifier "dev.savincord.cinemacord.vencord" --version "$VERSION" "$WORK_DIR/mode-vencord.pkg"
+pkgbuild --root "$WORK_DIR/equicord-root" --install-location "/" --identifier "dev.savincord.cinemacord.equicord" --version "$VERSION" "$WORK_DIR/mode-equicord.pkg"
+pkgbuild --root "$WORK_DIR/core-root" --install-location "/" --scripts "$WORK_DIR/core-scripts" --identifier "dev.savincord.cinemacord.core" --version "$VERSION" "$WORK_DIR/core.pkg"
 productbuild --distribution "$WORK_DIR/distribution.xml" --resources "$WORK_DIR/resources" --package-path "$WORK_DIR" "$OUT_DIR/CinemaCord-macOS-Installer.pkg"
 echo "Built: $OUT_DIR/CinemaCord-macOS-Installer.pkg"

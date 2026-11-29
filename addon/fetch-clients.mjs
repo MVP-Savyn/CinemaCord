@@ -9,26 +9,16 @@ const clientsOutRoot = path.join(rootDir, "release-out", "clients-dist");
 
 const CLIENTS = [
     {
-        name: "vencord-dist",
+        file: "vencord.asar",
         label: "Vencord",
         url: "https://github.com/Vendicated/Vencord/releases/latest/download/desktop.asar"
     },
     {
-        name: "equicord-dist",
+        file: "equicord.asar",
         label: "Equicord",
         url: "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
     }
 ];
-
-const KEEP_FILES = new Set([
-    "package.json",
-    "patcher.js",
-    "patcher.js.LEGAL.txt",
-    "preload.js",
-    "renderer.js",
-    "renderer.js.LEGAL.txt",
-    "renderer.css"
-]);
 
 function downloadBuffer(url, redirectsLeft = 8) {
     return new Promise((resolve, reject) => {
@@ -57,39 +47,14 @@ function downloadBuffer(url, redirectsLeft = 8) {
     });
 }
 
-function unpackAsar(asarBuf, destDir) {
-    if (asarBuf.length < 16) throw new Error("Archivo ASAR inválido (muy pequeño)");
-    const headerTotalSize = asarBuf.readUInt32LE(4);
-    const jsonSize = asarBuf.readUInt32LE(12);
-    const header = JSON.parse(asarBuf.subarray(16, 16 + jsonSize).toString("utf8"));
-    const dataBaseOffset = 8 + headerTotalSize;
-
-    fs.mkdirSync(destDir, { recursive: true });
-
-    const walk = (nodeFiles, relDir) => {
-        for (const [entryName, entry] of Object.entries(nodeFiles || {})) {
-            if (entry.files) {
-                walk(entry.files, relDir ? path.join(relDir, entryName) : entryName);
-                continue;
-            }
-            const relFile = relDir ? path.join(relDir, entryName) : entryName;
-            if (!KEEP_FILES.has(relFile.replace(/\\/g, "/"))) continue;
-            if (entry.unpacked) continue;
-
-            const offset = Number(entry.offset);
-            const size = Number(entry.size);
-            const outPath = path.join(destDir, relFile);
-            fs.mkdirSync(path.dirname(outPath), { recursive: true });
-            fs.writeFileSync(outPath, asarBuf.subarray(dataBaseOffset + offset, dataBaseOffset + offset + size));
-        }
-    };
-
-    walk(header.files, "");
-
-    for (const reqFile of ["package.json", "patcher.js", "preload.js", "renderer.js", "renderer.css"]) {
-        if (!fs.existsSync(path.join(destDir, reqFile))) {
-            throw new Error(`Falta archivo esperado tras extraer ASAR: ${reqFile}`);
-        }
+function validateAsar(buf, label) {
+    if (buf.length < 65536) {
+        throw new Error(`ASAR inválido para ${label} (${buf.length} bytes)`);
+    }
+    const jsonSize = buf.readUInt32LE(12);
+    const hdr = JSON.parse(buf.subarray(16, 16 + jsonSize).toString("utf8"));
+    if (!hdr?.files?.["patcher.js"] || !hdr?.files?.["preload.js"] || !hdr?.files?.["renderer.js"]) {
+        throw new Error(`El ASAR de ${label} no contiene patcher.js/preload.js/renderer.js`);
     }
 }
 
@@ -97,21 +62,26 @@ async function main() {
     const force = process.argv.includes("--force");
     fs.mkdirSync(clientsOutRoot, { recursive: true });
 
-    for (const client of CLIENTS) {
-        const destDir = path.join(clientsOutRoot, client.name);
-        const alreadyReady = ["patcher.js", "preload.js", "renderer.js", "renderer.css", "package.json"]
-            .every(f => fs.existsSync(path.join(destDir, f)));
+    // Remove legacy unpacked directories if present from previous builds
+    for (const oldDir of ["vencord-dist", "equicord-dist"]) {
+        fs.rmSync(path.join(clientsOutRoot, oldDir), { recursive: true, force: true });
+    }
 
-        if (alreadyReady && !force) {
-            console.log(`[CinemaCord] ${client.label} ya en caché: ${destDir}`);
-            continue;
+    for (const client of CLIENTS) {
+        const destPath = path.join(clientsOutRoot, client.file);
+        if (fs.existsSync(destPath) && !force) {
+            try {
+                validateAsar(fs.readFileSync(destPath), client.label);
+                console.log(`[CinemaCord] ${client.label} ya en caché: ${destPath}`);
+                continue;
+            } catch {}
         }
 
-        console.log(`[CinemaCord] Descargando ${client.label} oficial desde GitHub...`);
+        console.log(`[CinemaCord] Descargando ${client.label} oficial (desktop.asar)...`);
         const buf = await downloadBuffer(client.url);
-        fs.rmSync(destDir, { recursive: true, force: true });
-        unpackAsar(buf, destDir);
-        console.log(`[CinemaCord] ${client.label} extraído correctamente en ${destDir}`);
+        validateAsar(buf, client.label);
+        fs.writeFileSync(destPath, buf);
+        console.log(`[CinemaCord] ${client.label} guardado (${(buf.length / 1048576).toFixed(2)} MB): ${destPath}`);
     }
 }
 

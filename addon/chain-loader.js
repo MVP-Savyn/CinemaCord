@@ -63,8 +63,12 @@ function resolveOriginalPatcher() {
     } catch {}
 
     candidates.push(
+        path.join(CONFIG_BASE, "Equicord", "equicord.asar"),
+        path.join(CONFIG_BASE, "Equicord", "desktop.asar"),
         path.join(CONFIG_BASE, "Equicord", "dist", "desktop", "patcher.js"),
         path.join(CONFIG_BASE, "Equicord", "dist", "patcher.js"),
+        path.join(CONFIG_BASE, "Vencord", "vencord.asar"),
+        path.join(CONFIG_BASE, "Vencord", "desktop.asar"),
         path.join(CONFIG_BASE, "Vencord", "dist", "patcher.js"),
         path.join(CONFIG_BASE, "Vencord", "dist", "desktop", "patcher.js")
     );

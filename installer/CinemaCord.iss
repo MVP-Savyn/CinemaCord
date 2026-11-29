@@ -6,7 +6,7 @@
 
 #define MyAppName "CinemaCord"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 #define MyAppPublisher "SavinCord"
 #define MyAppURL "https://github.com/MVP-Savyn/CinemaCord"
@@ -60,8 +60,8 @@ Name: "discordpatch\existing"; Description: "Solo añadir el plugin CinemaCord (
 
 [Files]
 Source: "..\release-out\addon-dist\*"; DestDir: "{app}\addon-dist"; Flags: ignoreversion recursesubdirs
-Source: "..\release-out\clients-dist\vencord-dist\*"; DestDir: "{app}\clients\vencord-dist"; Components: discordpatch\vencord; Flags: ignoreversion recursesubdirs
-Source: "..\release-out\clients-dist\equicord-dist\*"; DestDir: "{app}\clients\equicord-dist"; Components: discordpatch\equicord; Flags: ignoreversion recursesubdirs
+Source: "..\release-out\clients-dist\vencord.asar"; DestDir: "{app}\clients"; Components: discordpatch\vencord; Flags: ignoreversion
+Source: "..\release-out\clients-dist\equicord.asar"; DestDir: "{app}\clients"; Components: discordpatch\equicord; Flags: ignoreversion
 Source: "assets\cinemacord.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "windows\install-addon.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -102,10 +102,14 @@ var
   P2PMode: String;
 begin
   HasVencord :=
+    FileExists(ExpandConstant('{userappdata}\Vencord\vencord.asar')) or
+    FileExists(ExpandConstant('{userappdata}\Vencord\desktop.asar')) or
     FileExists(ExpandConstant('{userappdata}\Vencord\dist\patcher.js')) or
     FileExists(ExpandConstant('{userappdata}\Vencord\dist\desktop\patcher.js'));
 
   HasEquicord :=
+    FileExists(ExpandConstant('{userappdata}\Equicord\equicord.asar')) or
+    FileExists(ExpandConstant('{userappdata}\Equicord\desktop.asar')) or
     FileExists(ExpandConstant('{userappdata}\Equicord\dist\desktop\patcher.js')) or
     FileExists(ExpandConstant('{userappdata}\Equicord\dist\patcher.js'));
 

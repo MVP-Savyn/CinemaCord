@@ -78,68 +78,60 @@ function Extract-RequireFromFile([string]$Path) {
     return $null
 }
 
+function Test-UsablePatcher([string]$Path) {
+    if (-not $Path -or ($Path -match "CinemaCord") -or -not (Test-Path $Path)) { return $false }
+    if ($Path -like "*\Vencord\dist\patcher.js") {
+        try {
+            $raw = [System.IO.File]::ReadAllText($Path, $Utf8NoBom)
+            if ($raw.Contains("migrateLegacyToAsar")) { return $false }
+        } catch {}
+    }
+    return $true
+}
+
 function Detect-ExistingPatcher([object[]]$DiscordInstalls) {
     foreach ($inst in $DiscordInstalls) {
         $res = $inst.ResourcesDir
         foreach ($shim in @((Join-Path $res "app\index.js"), (Join-Path $res "app.asar"))) {
             $p = Extract-RequireFromFile $shim
-            if ($p) { return $p }
+            if (Test-UsablePatcher $p) { return $p }
         }
     }
 
     $saved = Read-TargetConfig
     if ($saved -and $saved.targetPatcher) {
         $tp = [string]$saved.targetPatcher
-        if ($tp -and ($tp -notmatch "CinemaCord") -and (Test-Path $tp)) {
-            return $tp
-        }
+        if (Test-UsablePatcher $tp) { return $tp }
     }
 
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA "DiscordP2P\bundles\addon-dist\chain-loader.js"),
+        (Join-Path $env:APPDATA "Equicord\equicord.asar"),
+        (Join-Path $env:APPDATA "Equicord\desktop.asar"),
         (Join-Path $env:APPDATA "Equicord\dist\desktop\patcher.js"),
         (Join-Path $env:APPDATA "Equicord\dist\patcher.js"),
+        (Join-Path $env:APPDATA "Vencord\vencord.asar"),
+        (Join-Path $env:APPDATA "Vencord\desktop.asar"),
         (Join-Path $env:APPDATA "Vencord\dist\patcher.js"),
         (Join-Path $env:APPDATA "Vencord\dist\desktop\patcher.js")
     )
     foreach ($c in $candidates) {
-        if (Test-Path $c) { return $c }
+        if (Test-UsablePatcher $c) { return $c }
     }
     return $null
 }
 
-function Unpack-AsarCoreFiles([byte[]]$AsarBytes, [string]$DestDir) {
-    if ($AsarBytes.Length -lt 16) { throw "Archivo ASAR inválido" }
-    $headerTotalSize = [BitConverter]::ToUInt32($AsarBytes, 4)
-    $jsonSize = [BitConverter]::ToUInt32($AsarBytes, 12)
-    $headerJson = [System.Text.Encoding]::UTF8.GetString($AsarBytes, 16, [int]$jsonSize)
-    $header = $headerJson | ConvertFrom-Json
-    $dataBase = 8 + [int64]$headerTotalSize
-    $keep = @("package.json", "patcher.js", "patcher.js.LEGAL.txt", "preload.js", "renderer.js", "renderer.js.LEGAL.txt", "renderer.css")
+function Install-ClientAsar([ValidateSet("Vencord", "Equicord")][string]$ClientName) {
+    $asarName = if ($ClientName -eq "Equicord") { "equicord.asar" } else { "vencord.asar" }
+    $srcAsar = Join-Path $ClientsDir $asarName
+    $clientBase = Join-Path $env:APPDATA $ClientName
+    $destAsar = Join-Path $clientBase $asarName
+    New-Item -ItemType Directory -Force -Path $clientBase | Out-Null
 
-    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
-    foreach ($name in $keep) {
-        $prop = $header.files.PSObject.Properties[$name]
-        if (-not $prop) { continue }
-        $entry = $prop.Value
-        $offset = $dataBase + [int64]$entry.offset
-        $size = [int]$entry.size
-        $outBytes = New-Object byte[] $size
-        [Array]::Copy($AsarBytes, $offset, $outBytes, 0, $size)
-        [System.IO.File]::WriteAllBytes((Join-Path $DestDir $name), $outBytes)
-    }
-}
-
-function Install-ClientDist([ValidateSet("Vencord", "Equicord")][string]$ClientName) {
-    $sub = if ($ClientName -eq "Equicord") { "equicord-dist" } else { "vencord-dist" }
-    $srcDist = Join-Path $ClientsDir $sub
-    $destDist = Join-Path $env:APPDATA "$ClientName\dist"
-    New-Item -ItemType Directory -Force -Path $destDist | Out-Null
-
-    if (Test-Path (Join-Path $srcDist "patcher.js")) {
-        Copy-Item -Path (Join-Path $srcDist "*") -Destination $destDist -Force
-        Write-Host "[CinemaCord] $ClientName instalado/actualizado en $destDist desde paquete offline."
-    } elseif (-not (Test-Path (Join-Path $destDist "patcher.js"))) {
+    if (Test-Path $srcAsar) {
+        Copy-Item -Path $srcAsar -Destination $destAsar -Force
+        Write-Host "[CinemaCord] $ClientName instalado en $destAsar desde paquete offline."
+    } elseif (-not (Test-Path $destAsar)) {
         $url = if ($ClientName -eq "Equicord") {
             "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
         } else {
@@ -149,18 +141,16 @@ function Install-ClientDist([ValidateSet("Vencord", "Equicord")][string]$ClientN
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $wc = New-Object System.Net.WebClient
         $wc.Headers.Add("User-Agent", "CinemaCord-Installer/1.0")
-        $asarBytes = $wc.DownloadData($url)
-        Unpack-AsarCoreFiles $asarBytes $destDist
-        Write-Host "[CinemaCord] $ClientName descargado y extraído en $destDist."
+        $wc.DownloadFile($url, $destAsar)
+        Write-Host "[CinemaCord] $ClientName descargado en $destAsar."
     } else {
-        Write-Host "[CinemaCord] Usando $ClientName existente en $destDist."
+        Write-Host "[CinemaCord] Usando $ClientName existente en $destAsar."
     }
 
-    $patcher = Join-Path $destDist "patcher.js"
-    if (-not (Test-Path $patcher)) {
-        throw "No se pudo preparar $patcher para $ClientName."
+    if (-not (Test-Path $destAsar)) {
+        throw "No se pudo preparar $destAsar para $ClientName."
     }
-    return $patcher
+    return $destAsar
 }
 
 function Write-InjectorAsar([string]$AsarPath, [string]$TargetJsPath) {
@@ -267,10 +257,10 @@ if ($resolvedMode -eq "auto") {
 $patcher = $null
 switch ($resolvedMode) {
     "vencord" {
-        $patcher = Install-ClientDist "Vencord"
+        $patcher = Install-ClientAsar "Vencord"
     }
     "equicord" {
-        $patcher = Install-ClientDist "Equicord"
+        $patcher = Install-ClientAsar "Equicord"
     }
     "existing" {
         $patcher = Detect-ExistingPatcher $discordInstalls
