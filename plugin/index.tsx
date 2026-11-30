@@ -161,7 +161,8 @@ function openNativeStremio(trigger: "chat" | "voice" = "chat") {
 const MODE_ICONS = {
     tunnel: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9.5 12.2l1.8 1.8 3.4-3.6"/></svg>',
     torrent: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"/></svg>',
-    local: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>'
+    local: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>',
+    native: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M7 12h10M12 7v10"/></svg>'
 };
 
 let cfAuthPollTimer: number | null = null;
@@ -358,12 +359,24 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     const optStremio = makeCard({
         iconSvg: MODE_ICONS.torrent,
         accent: "torrent",
-        titleText: "Stremio",
+        titleText: "Stremio (ventana integrada)",
         badgeText: "Catálogo online",
-        descText: "Busca películas y series en Stremio. Al unirse, cada espectador elige túnel Cloudflare o P2P directo.",
+        descText: "Busca películas y series en Stremio Web. Al unirse, cada espectador elige túnel Cloudflare o P2P directo.",
         onClick: () => {
             closeModal();
             openNativeStremio(trigger);
+        }
+    });
+
+    const optNative = makeCard({
+        iconSvg: MODE_ICONS.native,
+        accent: "best",
+        titleText: "Stremio nativo (app de escritorio)",
+        badgeText: "Calidad máxima",
+        descText: "Ya estás viendo algo en la app nativa de Stremio. Busca el título aquí y compártelo en la llamada con calidad 4K/HDR/TrueHD.",
+        onClick: () => {
+            closeModal();
+            openStremioNativeSearchModal(trigger);
         }
     });
 
@@ -382,11 +395,410 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     grid.append(
         makeSectionLabel("Fuente del contenido"),
         optStremio,
+        optNative,
         optLocal,
         makeSectionLabel("Cuenta de Cloudflare (opcional)"),
         createCloudflareAuthRow()
     );
     card.append(title, desc, grid);
+    backdrop.appendChild(card);
+    backdrop.onclick = closeModal;
+    document.body.appendChild(backdrop);
+    window.addEventListener("keydown", onKey, true);
+}
+
+/**
+ * Modal para buscar contenido en catálogo Cinemeta y compartirlo
+ * desde la app nativa de Stremio (calidad máxima 4K/HDR/TrueHD).
+ */
+function openStremioNativeSearchModal(trigger: "chat" | "voice" = "chat") {
+    document.getElementById("cc-url-modal-backdrop")?.remove();
+    const backdrop = document.createElement("div");
+    backdrop.id = "cc-url-modal-backdrop";
+    backdrop.className = "cc-url-modal-backdrop";
+
+    const card = document.createElement("div");
+    card.className = "cc-url-modal cc-mode-modal";
+    card.style.maxWidth = "640px";
+    card.onclick = e => e.stopPropagation();
+
+    const title = document.createElement("div");
+    title.className = "cc-url-modal-title";
+    title.textContent = "🖥 Stremio nativo — Buscar para compartir";
+
+    const desc = document.createElement("p");
+    desc.className = "cc-url-modal-desc";
+    desc.textContent = "Escribe el título de lo que estás viendo en la app nativa de Stremio. Usaremos Cinemeta para encontrar el torrent y crear la sala.";
+
+    const searchWrapper = document.createElement("div");
+    searchWrapper.style.display = "flex";
+    searchWrapper.style.gap = "8px";
+    searchWrapper.style.marginBottom = "12px";
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "cc-url-input";
+    input.placeholder = "Ej: Breaking Bad, The Matrix, Juego de Tronos...";
+    input.style.flex = "1";
+    input.autofocus = true;
+
+    const searchBtn = document.createElement("button");
+    searchBtn.type = "button";
+    searchBtn.className = "cc-url-btn primary";
+    searchBtn.textContent = "Buscar";
+    searchBtn.style.flexShrink = "0";
+
+    searchWrapper.append(input, searchBtn);
+
+    const resultsContainer = document.createElement("div");
+    resultsContainer.className = "cc-native-results";
+    resultsContainer.style.maxHeight = "360px";
+    resultsContainer.style.overflowY = "auto";
+    resultsContainer.style.display = "flex";
+    resultsContainer.style.flexDirection = "column";
+    resultsContainer.style.gap = "8px";
+
+    const loadingEl = document.createElement("div");
+    loadingEl.className = "cc-native-loading";
+    loadingEl.style.display = "none";
+    loadingEl.style.padding = "20px";
+    loadingEl.style.textAlign = "center";
+    loadingEl.style.color = "rgba(236, 232, 255, 0.7)";
+    loadingEl.textContent = "Buscando...";
+
+    const errorEl = document.createElement("div");
+    errorEl.className = "cc-url-error";
+    errorEl.style.display = "none";
+
+    const closeModal = () => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeModal();
+        }
+    };
+
+    const doSearch = async (query: string) => {
+        const q = query.trim();
+        if (!q) return;
+        resultsContainer.innerHTML = "";
+        loadingEl.style.display = "block";
+        errorEl.style.display = "none";
+
+        try {
+            const res = await fetch(`https://v3-cinemeta.strem.io/catalog/movie/top/search=${encodeURIComponent(q)}.json`, {
+                headers: { Accept: "application/json" },
+                signal: AbortSignal.timeout(10000)
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            const metas = data.metas || [];
+
+            // Also search series
+            const seriesRes = await fetch(`https://v3-cinemeta.strem.io/catalog/series/top/search=${encodeURIComponent(q)}.json`, {
+                headers: { Accept: "application/json" },
+                signal: AbortSignal.timeout(10000)
+            });
+            if (seriesRes.ok) {
+                const seriesData = await seriesRes.json();
+                metas.push(...(seriesData.metas || []));
+            }
+
+            loadingEl.style.display = "none";
+
+            if (metas.length === 0) {
+                errorEl.textContent = "No se encontraron resultados. Prueba con otro título.";
+                errorEl.style.display = "block";
+                return;
+            }
+
+            // Render results
+            metas.forEach((meta: any) => {
+                const isSeries = meta.type === "series";
+                const item = document.createElement("button");
+                item.type = "button";
+                item.className = "cc-native-result-item";
+                item.style.display = "flex";
+                item.style.alignItems = "center";
+                item.style.gap = "12px";
+                item.style.padding = "10px 12px";
+                item.style.background = "rgba(255, 255, 255, 0.04)";
+                item.style.border = "1px solid rgba(255, 255, 255, 0.08)";
+                item.style.borderRadius = "10px";
+                item.style.color = "#f5f3ff";
+                item.style.textAlign = "left";
+                item.style.cursor = "pointer";
+                item.style.transition = "background 0.15s, border-color 0.15s";
+
+                const poster = document.createElement("img");
+                poster.src = meta.poster || `https://images.metahub.space/poster/medium/${meta.id}/img`;
+                poster.alt = "";
+                poster.style.width = "56px";
+                poster.style.height = "84px";
+                poster.style.objectFit = "cover";
+                poster.style.borderRadius = "6px";
+                poster.style.flexShrink = "0";
+                poster.onerror = () => { poster.src = "https://images.metahub.space/poster/medium/tt0000000/img"; };
+
+                const info = document.createElement("div");
+                info.style.flex = "1";
+                info.style.minWidth = "0";
+
+                const name = document.createElement("div");
+                name.style.fontWeight = "600";
+                name.style.fontSize = "14px";
+                name.style.whiteSpace = "nowrap";
+                name.style.overflow = "hidden";
+                name.style.textOverflow = "ellipsis";
+                name.textContent = meta.name || meta.title || "Sin título";
+
+                const metaInfo = document.createElement("div");
+                metaInfo.style.fontSize = "12px";
+                metaInfo.style.color = "rgba(236, 232, 255, 0.65)";
+                metaInfo.style.marginTop = "2px";
+                const year = meta.year ? ` · ${meta.year}` : "";
+                const typeLabel = isSeries ? "Serie" : "Película";
+                metaInfo.textContent = `${typeLabel}${year}`;
+
+                info.append(name, metaInfo);
+
+                const arrow = document.createElement("span");
+                arrow.textContent = "→";
+                arrow.style.color = "rgba(236, 232, 255, 0.4)";
+                arrow.style.fontSize = "18px";
+                arrow.style.flexShrink = "0";
+
+                item.append(poster, info, arrow);
+
+                item.onmouseenter = () => {
+                    item.style.background = "rgba(255, 255, 255, 0.08)";
+                    item.style.borderColor = "rgba(167, 139, 250, 0.4)";
+                };
+                item.onmouseleave = () => {
+                    item.style.background = "rgba(255, 255, 255, 0.04)";
+                    item.style.borderColor = "rgba(255, 255, 255, 0.08)";
+                };
+
+                item.onclick = () => {
+                    if (isSeries) {
+                        openSeasonEpisodeSelector(meta, trigger, closeModal);
+                    } else {
+                        closeModal();
+                        startNativeStremioSession(meta, trigger);
+                    }
+                };
+
+                resultsContainer.appendChild(item);
+            });
+        } catch (err) {
+            loadingEl.style.display = "none";
+            errorEl.textContent = `Error: ${err instanceof Error ? err.message : "No se pudo buscar"}`;
+            errorEl.style.display = "block";
+        }
+    };
+
+    const openSeasonEpisodeSelector = (meta: any, trigger: "chat" | "voice", onClose: () => void) => {
+        // Fetch seasons
+        fetch(`https://v3-cinemeta.strem.io/meta/series/${meta.id}.json`, {
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(10000)
+        })
+        .then(r => r.json())
+        .then(data => {
+            const fullMeta = data.meta;
+            if (!fullMeta || !fullMeta.videos) return;
+
+            // Group by season
+            const seasons: Record<number, typeof fullMeta.videos> = {};
+            fullMeta.videos.forEach((ep: any) => {
+                const s = Number(ep.season);
+                if (!seasons[s]) seasons[s] = [];
+                seasons[s].push(ep);
+            });
+
+            // Replace results with season selector
+            resultsContainer.innerHTML = "";
+
+            const backBtn = document.createElement("button");
+            backBtn.type = "button";
+            backBtn.className = "cc-url-btn secondary";
+            backBtn.textContent = "← Volver a resultados";
+            backBtn.style.marginBottom = "12px";
+            backBtn.onclick = () => {
+                input.value = meta.name || "";
+                doSearch(meta.name || "");
+            };
+            resultsContainer.appendChild(backBtn);
+
+            Object.keys(seasons).sort((a, b) => Number(a) - Number(b)).forEach(seasonNum => {
+                const eps = seasons[Number(seasonNum)];
+                const seasonDiv = document.createElement("div");
+                seasonDiv.style.marginBottom = "12px";
+
+                const seasonTitle = document.createElement("div");
+                seasonTitle.style.fontWeight = "600";
+                seasonTitle.style.marginBottom = "8px";
+                seasonTitle.style.color = "#c4b5fd";
+                seasonTitle.textContent = `Temporada ${seasonNum}`;
+                seasonDiv.appendChild(seasonTitle);
+
+                const epsGrid = document.createElement("div");
+                epsGrid.style.display = "grid";
+                epsGrid.style.gridTemplateColumns = "repeat(auto-fill, minmax(140px, 1fr))";
+                epsGrid.style.gap = "8px";
+
+                eps.forEach((ep: any) => {
+                    const epBtn = document.createElement("button");
+                    epBtn.type = "button";
+                    epBtn.className = "cc-native-ep-btn";
+                    epBtn.style.padding = "10px 12px";
+                    epBtn.style.background = "rgba(255, 255, 255, 0.04)";
+                    epBtn.style.border = "1px solid rgba(255, 255, 255, 0.08)";
+                    epBtn.style.borderRadius = "8px";
+                    epBtn.style.color = "#f5f3ff";
+                    epBtn.style.fontSize = "13px";
+                    epBtn.style.cursor = "pointer";
+                    epBtn.style.transition = "background 0.15s";
+                    epBtn.textContent = `E${String(ep.episode).padStart(2, "0")} · ${ep.title || ""}`;
+
+                    epBtn.onmouseenter = () => epBtn.style.background = "rgba(255, 255, 255, 0.08)";
+                    epBtn.onmouseleave = () => epBtn.style.background = "rgba(255, 255, 255, 0.04)";
+
+                    epBtn.onclick = () => {
+                        onClose();
+                        startNativeStremioSeasonEpisode(meta, trigger, Number(seasonNum), Number(ep.episode));
+                    };
+                    epsGrid.appendChild(epBtn);
+                });
+
+                seasonDiv.appendChild(epsGrid);
+                resultsContainer.appendChild(seasonDiv);
+            });
+        })
+        .catch(() => {
+            errorEl.textContent = "No se pudieron cargar las temporadas";
+            errorEl.style.display = "block";
+        });
+    };
+
+    const startNativeStremioSession = async (meta: any, trigger: "chat" | "voice") => {
+        const native = getNative();
+        if (!native) return;
+
+        // Prepare media info for CinemaCord
+        const mediaInfo: any = {
+            id: meta.id,
+            type: meta.type,
+            title: meta.name || meta.title,
+            poster: meta.poster,
+            imdbId: meta.id.startsWith("tt") ? meta.id : undefined,
+        };
+        if (meta.type === "series") {
+            mediaInfo.type = "series";
+        }
+
+        captureActiveChatTargets(trigger);
+        void native.setRuntimeOptions?.({
+            allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+            streamMode: "tunnel"
+        }).catch(() => {});
+        void native.setCloudflareTunnelConfig?.(
+            settings.store.cloudflareTunnelName || "",
+            settings.store.cloudflareHostname || ""
+        ).catch(() => {});
+
+        activityState.loading = true;
+        activityState.joined = true;
+        activityState.embedUrl = null;
+        activityState.inviteUrl = null;
+        activityState.title = meta.name || meta.title || "CinemaCord";
+        activityState.token = "stremio-host";
+        activityState.isHost = true;
+        activityState.isMirror = false;
+        activityState.maximized = false;
+        ensureTileMountAndRender();
+
+        try {
+            await native.openExternalStremioWindow?.(
+                getHostDisplayName(),
+                true,
+                "tunnel"
+            ).catch(() => {});
+        } catch (err) {
+            console.error("[CinemaCord] Error starting native Stremio session:", err);
+            showToast?.("Error al iniciar la sesión");
+        }
+    };
+
+    const startNativeStremioSeasonEpisode = async (meta: any, trigger: "chat" | "voice", season: number, episode: number) => {
+        const native = getNative();
+        if (!native) return;
+
+        const mediaInfo: any = {
+            id: meta.id,
+            type: "series",
+            title: meta.name || meta.title,
+            poster: meta.poster,
+            imdbId: meta.id.startsWith("tt") ? meta.id : undefined,
+            season,
+            episode
+        };
+
+        captureActiveChatTargets(trigger);
+        void native.setRuntimeOptions?.({
+            allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+            streamMode: "tunnel"
+        }).catch(() => {});
+        void native.setCloudflareTunnelConfig?.(
+            settings.store.cloudflareTunnelName || "",
+            settings.store.cloudflareHostname || ""
+        ).catch(() => {});
+
+        activityState.loading = true;
+        activityState.joined = true;
+        activityState.embedUrl = null;
+        activityState.inviteUrl = null;
+        activityState.title = `${meta.name || meta.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
+        activityState.token = "stremio-host";
+        activityState.isHost = true;
+        activityState.isMirror = false;
+        activityState.maximized = false;
+        ensureTileMountAndRender();
+
+        try {
+            await native.openExternalStremioWindow?.(
+                getHostDisplayName(),
+                true,
+                "tunnel"
+            ).catch(() => {});
+        } catch (err) {
+            console.error("[CinemaCord] Error starting native Stremio session:", err);
+            showToast?.("Error al iniciar la sesión");
+        }
+    };
+
+    const handleSearch = () => {
+        doSearch(input.value);
+    };
+
+    searchBtn.onclick = handleSearch;
+    input.onkeydown = (ev) => {
+        if (ev.key === "Enter") handleSearch();
+    };
+
+    const actions = document.createElement("div");
+    actions.className = "cc-url-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "cc-url-btn cancel";
+    cancelBtn.textContent = "Cancelar";
+    cancelBtn.onclick = closeModal;
+    actions.appendChild(cancelBtn);
+
+    card.append(title, desc, searchWrapper, loadingEl, errorEl, resultsContainer, actions);
     backdrop.appendChild(card);
     backdrop.onclick = closeModal;
     document.body.appendChild(backdrop);
@@ -2128,7 +2540,10 @@ export default definePlugin({
         }).catch(() => {});
 
         // Start Stremio playback detection (auto-detect play in native Stremio app)
-        getNative()?.startStremioPlaybackDetection?.().catch(() => {});
+        console.log("[CinemaCord] Calling startStremioPlaybackDetection...");
+        getNative()?.startStremioPlaybackDetection?.()
+            .then(() => console.log("[CinemaCord] startStremioPlaybackDetection OK"))
+            .catch(err => console.error("[CinemaCord] startStremioPlaybackDetection ERROR:", err));
 
         bridgePollTimer = window.setInterval(async () => {
             try {

@@ -1459,7 +1459,9 @@ function generatePlaybackKey(info: StremioPlaybackInfo): string {
 
 async function pollStremioPlaybackOnce(): Promise<void> {
     try {
+        console.log("[CinemaCord] Polling Stremio playback...");
         const info = await getStremioPlaybackInfo();
+        console.log("[CinemaCord] Stremio playback info:", info);
         if (!info) {
             // No playback - reset last detected key so we can detect next play
             lastDetectedPlaybackKey = null;
@@ -1488,7 +1490,7 @@ async function pollStremioPlaybackOnce(): Promise<void> {
             }
         });
     } catch (err) {
-        // Silent fail - Stremio might not be running or endpoint changed
+        console.warn("[CinemaCord] Stremio playback poll error:", err);
     }
 }
 
@@ -1509,11 +1511,13 @@ function stopStremioPlaybackPolling(): void {
 }
 
 export async function startStremioPlaybackDetection(_: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    console.log("[CinemaCord] Starting Stremio playback detection polling");
     startStremioPlaybackPolling();
     return { ok: true };
 }
 
 export async function stopStremioPlaybackDetection(_: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    console.log("[CinemaCord] Stopping Stremio playback detection polling");
     stopStremioPlaybackPolling();
     return { ok: true };
 }
