@@ -12,7 +12,7 @@ const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\
 
 type BridgeEventEntry = {
     seq?: number;
-    kind?: "starting" | "started" | "error" | "escape" | "tunnel-ready";
+    kind?: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel";
     data?: any;
     error?: string;
 };
@@ -892,7 +892,16 @@ function ensureTileMountAndRender() {
             clearGridHostClasses(grid);
             if (grid !== callEl) {
                 grid.classList.add("cc-grid-host");
-                const peers = Array.from(grid.children).filter(c => c !== tileRootEl && (c as HTMLElement).getBoundingClientRect().width >= 80).length;
+                // Contar peers recursivamente: buscar todos los tiles de participantes
+                // (excluyendo nuestro tile y elementos de controles inferiores)
+                const participantTiles = grid.querySelectorAll('[class*="tile_"], [class*="participant_"], [class*="tileChild_"]');
+                const peers = Array.from(participantTiles).filter((el: Element): el is HTMLElement => {
+                    const h = el as HTMLElement;
+                    if (h.id === "cc-activity-tile" || h.closest("#cc-activity-tile")) return false;
+                    if (h.closest('[class*="bottomControls_"]')) return false;
+                    const r = h.getBoundingClientRect();
+                    return r.width >= 80 && r.height >= 60;
+                }).length;
                 grid.dataset.ccPeers = String(Math.max(1, peers));
             }
             if (tileRootEl.parentElement !== grid) {
@@ -1404,6 +1413,19 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
         }
     } else if (entry.kind === "error" && entry.error) {
         showToast?.(`Error en CinemaCord: ${entry.error}`);
+    } else if (entry.kind === "cancel") {
+        // Stremio window closed before stream started -> clear loading state
+        if (activityState.loading && activityState.token === "stremio-host") {
+            activityState.loading = false;
+            activityState.joined = false;
+            activityState.embedUrl = null;
+            activityState.inviteUrl = null;
+            activityState.token = null;
+            activityState.isHost = false;
+            activityState.isMirror = false;
+            activityState.maximized = false;
+            ensureTileMountAndRender();
+        }
     }
 }
 

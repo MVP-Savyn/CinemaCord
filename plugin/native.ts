@@ -178,9 +178,9 @@ function ensureStremioSessionCorsBypass(stremioSes?: any) {
         // ignore if Electron session webRequest is unavailable
     }
 }
-const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready"; data?: unknown; error?: string; }> = [];
+const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }> = [];
 
-function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready"; data?: unknown; error?: string; }) {
+function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }) {
     bridgeSeq += 1;
     const entry = { seq: bridgeSeq, ...ev };
     bridgeEvents.push(entry);
@@ -1186,6 +1186,10 @@ export async function openExternalStremioWindow(
         }
         // User manually closed Stremio Web -> cancel everything silently with zero prompts
         cancelActiveLaunchSilently();
+        // Notify plugin to clear loading state if no stream was started yet
+        if (activeLaunchId > 0 && !cancelledLaunchIds.has(activeLaunchId)) {
+            pushBridgeEvent({ kind: "cancel" });
+        }
     });
     void externalStremioWin.loadURL("https://web.stremio.com/");
     return { ok: true };

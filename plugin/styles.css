@@ -50,30 +50,38 @@
     max-width: calc(50% - 10px) !important;
 }
 
-/* 2 peers + tile CinemaCord: layout en L estable (CSS grid) para evitar que
-   el 2º participante salte a una segunda fila fuera del área visible.
-   Columna 1: los 2 participantes apilados. Columna 2: el tile a lo alto. */
-.cc-grid-host[data-cc-peers="2"] {
+/* ============================================================
+   GRID HOST: Layout estable para N participantes + tile CinemaCord
+   Usa CSS Grid para cualquier número de peers (1, 2, 3, 4, 5...).
+   Columna 1: participantes apilados verticalmente (auto-height).
+   Columna 2: tile CinemaCord a lo alto (span N filas).
+   ============================================================ */
+.cc-grid-host {
     display: grid !important;
-    grid-template-columns: 1fr 1.5fr !important;
-    grid-template-rows: 1fr 1fr !important;
+    grid-template-columns: 1fr minmax(280px, 1.8fr) !important;
     gap: 12px !important;
     padding: 12px !important;
-}
-.cc-grid-host[data-cc-peers="2"] > #cc-activity-tile {
-    grid-row: 1 / 3 !important;
-    grid-column: 2 !important;
     width: 100% !important;
-    height: auto !important;
+    height: 100% !important;
+    box-sizing: border-box !important;
+    align-items: start !important;
+}
+
+.cc-grid-host > #cc-activity-tile {
+    grid-column: 2 !important;
+    grid-row: 1 / -1 !important; /* ocupa todas las filas de peers */
+    width: 100% !important;
+    height: 100% !important;
     min-width: 0 !important;
     min-height: 0 !important;
     max-width: 100% !important;
     max-height: 100% !important;
     aspect-ratio: 16 / 9 !important;
-    align-self: center !important;
+    align-self: start !important;
     justify-self: center !important;
 }
-.cc-grid-host[data-cc-peers="2"] > :not(#cc-activity-tile) {
+
+.cc-grid-host > :not(#cc-activity-tile) {
     grid-column: 1 !important;
     width: 100% !important;
     height: auto !important;
@@ -84,6 +92,21 @@
     aspect-ratio: 16 / 9 !important;
     align-self: center !important;
     justify-self: center !important;
+}
+
+/* Override para 1 peer: reparto 50/50 más equilibrado */
+.cc-grid-host[data-cc-peers="1"] {
+    grid-template-columns: 1fr 1fr !important;
+}
+.cc-grid-host[data-cc-peers="1"] > #cc-activity-tile {
+    aspect-ratio: 16 / 9 !important;
+}
+
+/* Asegurar que el tile no se encoja en grids con muchos peers */
+@media (max-height: 600px) {
+    .cc-grid-host > #cc-activity-tile {
+        min-height: 160px !important;
+    }
 }
 
 .cc-activity-tile {
