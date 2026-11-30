@@ -55,6 +55,10 @@ export interface StremioStreamItem {
     url?: string;
     infoHash?: string;
     fileIdx?: number;
+    /** Season number (for series episodes, added by Cinemeta) */
+    season?: number;
+    /** Episode number (for series episodes, added by Cinemeta) */
+    episode?: number;
     sources?: string[];
     behaviorHints?: {
         bingeGroup?: string;

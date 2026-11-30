@@ -6,7 +6,7 @@ import definePlugin, { IconComponent } from "@utils/types";
 import { React, showToast, UserStore } from "@webpack/common";
 
 import { settings } from "./settings";
-import type { CinemaRoomSnapshot, CloudflareAuthState, StreamShareMode, StremioServerStatus, TunnelState } from "./types";
+import type { CinemaRoomSnapshot, CloudflareAuthState, MediaType, StreamShareMode, StremioServerStatus, StremioStreamItem, TunnelState } from "./types";
 
 const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?/i;
 
@@ -30,7 +30,8 @@ type NativeApi = {
     openExternalStremioWindow: (hostName: string, ensurePublicTunnel?: boolean, streamMode?: StreamShareMode) => Promise<{ ok: boolean; }>;
     pickLocalMediaFile: () => Promise<{ filePath: string; filename: string; } | null>;
     startCinemaFromLocalFile: (hostName: string, filePath: string, ensurePublicTunnel?: boolean) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
-    startCinemaFromUrl: (hostName: string, payload: { sourceUrl: string; title?: string; }, ensurePublicTunnel?: boolean, streamMode?: StreamShareMode) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
+    startCinemaFromUrl: (hostName: string, payload: { sourceUrl: string; title?: string; mediaType?: MediaType; imdbId?: string; videoId?: string; infoHash?: string; fileIdx?: number; }, ensurePublicTunnel?: boolean, streamMode?: StreamShareMode) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
+    stremioGetStreams: (type: MediaType, id: string) => Promise<StremioStreamItem[]>;
     joinTorrentDirectRoom: (viewerName: string, roomUrl: string) => Promise<{ snapshot: CinemaRoomSnapshot; }>;
     closeViewerMirror: () => Promise<{ ok: boolean; }>;
     pollBridgeEvents: (afterSeq: number) => Promise<BridgeEventEntry[]>;
@@ -688,48 +689,77 @@ function openStremioNativeSearchModal(trigger: "chat" | "voice" = "chat") {
         const native = getNative();
         if (!native) return;
 
-        // Prepare media info for CinemaCord
-        const mediaInfo: any = {
-            id: meta.id,
-            type: meta.type,
-            title: meta.name || meta.title,
-            poster: meta.poster,
-            imdbId: meta.id.startsWith("tt") ? meta.id : undefined,
-        };
-        if (meta.type === "series") {
-            mediaInfo.type = "series";
-        }
+        const mediaType = meta.type === "series" ? "series" : "movie";
+        const mediaId = meta.id;
 
-        captureActiveChatTargets(trigger);
-        void native.setRuntimeOptions?.({
-            allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
-            streamMode: "tunnel"
-        }).catch(() => {});
-        void native.setCloudflareTunnelConfig?.(
-            settings.store.cloudflareTunnelName || "",
-            settings.store.cloudflareHostname || ""
-        ).catch(() => {});
-
-        activityState.loading = true;
-        activityState.joined = true;
-        activityState.embedUrl = null;
-        activityState.inviteUrl = null;
-        activityState.title = meta.name || meta.title || "CinemaCord";
-        activityState.token = "stremio-host";
-        activityState.isHost = true;
-        activityState.isMirror = false;
-        activityState.maximized = false;
-        ensureTileMountAndRender();
-
+        // Fetch streams from Stremio addons to get infoHash/fileIdx
         try {
-            await native.openExternalStremioWindow?.(
+            showToast?.("Buscando streams disponibles...");
+            const streams: StremioStreamItem[] = await native.stremioGetStreams?.(mediaType, mediaId) || [];
+            if (!streams.length) {
+                throw new Error("No se encontraron streams para este contenido");
+            }
+
+            // Prefer torrent stream (has infoHash) for best quality + P2P option
+            // Fallback to first stream if no torrent
+            const torrentStream = streams.find((s: StremioStreamItem) => s.infoHash);
+            const selectedStream = torrentStream || streams[0];
+
+            const hasTorrent = !!selectedStream.infoHash;
+            const fileIdx = typeof selectedStream.fileIdx === "number" ? selectedStream.fileIdx : 0;
+            const sourceUrl = selectedStream.infoHash
+                ? `http://127.0.0.1:11470/${selectedStream.infoHash.toLowerCase()}/${fileIdx}`
+                : (selectedStream.url || "");
+
+            captureActiveChatTargets(trigger);
+            void native.setRuntimeOptions?.({
+                allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+                streamMode: "tunnel"
+            }).catch(() => {});
+            void native.setCloudflareTunnelConfig?.(
+                settings.store.cloudflareTunnelName || "",
+                settings.store.cloudflareHostname || ""
+            ).catch(() => {});
+
+            activityState.loading = true;
+            activityState.joined = true;
+            activityState.embedUrl = null;
+            activityState.inviteUrl = null;
+            activityState.title = meta.name || meta.title || "CinemaCord";
+            activityState.token = "stremio-host";
+            activityState.isHost = true;
+            activityState.isMirror = false;
+            activityState.maximized = false;
+            ensureTileMountAndRender();
+
+            // Start the cinema session with the selected stream
+            const res = await native.startCinemaFromUrl?.(
                 getHostDisplayName(),
+                {
+                    sourceUrl,
+                    title: meta.name || meta.title,
+                    mediaType: mediaType as MediaType,
+                    imdbId: meta.id.startsWith("tt") ? mediaId : undefined,
+                    infoHash: selectedStream.infoHash,
+                    fileIdx,
+                },
                 true,
                 "tunnel"
-            ).catch(() => {});
+            );
+
+            if (res?.snapshot) {
+                showToast?.(hasTorrent
+                    ? "Sesión iniciada con torrent (P2P disponible)"
+                    : "Sesión iniciada (stream directo)"
+                );
+            }
         } catch (err) {
             console.error("[CinemaCord] Error starting native Stremio session:", err);
-            showToast?.("Error al iniciar la sesión");
+            showToast?.(`Error: ${err instanceof Error ? err.message : "No se pudo iniciar"}`);
+            activityState.loading = false;
+            activityState.joined = false;
+            activityState.token = null;
+            ensureTileMountAndRender();
         }
     };
 
@@ -737,46 +767,77 @@ function openStremioNativeSearchModal(trigger: "chat" | "voice" = "chat") {
         const native = getNative();
         if (!native) return;
 
-        const mediaInfo: any = {
-            id: meta.id,
-            type: "series",
-            title: meta.name || meta.title,
-            poster: meta.poster,
-            imdbId: meta.id.startsWith("tt") ? meta.id : undefined,
-            season,
-            episode
-        };
+        const mediaId = meta.id;
 
-        captureActiveChatTargets(trigger);
-        void native.setRuntimeOptions?.({
-            allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
-            streamMode: "tunnel"
-        }).catch(() => {});
-        void native.setCloudflareTunnelConfig?.(
-            settings.store.cloudflareTunnelName || "",
-            settings.store.cloudflareHostname || ""
-        ).catch(() => {});
-
-        activityState.loading = true;
-        activityState.joined = true;
-        activityState.embedUrl = null;
-        activityState.inviteUrl = null;
-        activityState.title = `${meta.name || meta.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
-        activityState.token = "stremio-host";
-        activityState.isHost = true;
-        activityState.isMirror = false;
-        activityState.maximized = false;
-        ensureTileMountAndRender();
-
+        // Fetch streams for this specific episode
         try {
-            await native.openExternalStremioWindow?.(
+            showToast?.("Buscando stream del episodio...");
+            const streams: StremioStreamItem[] = await native.stremioGetStreams?.("series", mediaId) || [];
+            if (!streams.length) {
+                throw new Error("No se encontraron streams para este episodio");
+            }
+
+            // Find the specific episode stream
+            const epStream = streams.find((s: StremioStreamItem) => s.season === season && s.episode === episode);
+            if (!epStream) {
+                throw new Error(`No se encontró stream para S${season}E${episode}`);
+            }
+
+            const hasTorrent = !!epStream.infoHash;
+            const fileIdx = typeof epStream.fileIdx === "number" ? epStream.fileIdx : 0;
+            const sourceUrl = epStream.infoHash
+                ? `http://127.0.0.1:11470/${epStream.infoHash.toLowerCase()}/${fileIdx}`
+                : (epStream.url || "");
+
+            captureActiveChatTargets(trigger);
+            void native.setRuntimeOptions?.({
+                allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+                streamMode: "tunnel"
+            }).catch(() => {});
+            void native.setCloudflareTunnelConfig?.(
+                settings.store.cloudflareTunnelName || "",
+                settings.store.cloudflareHostname || ""
+            ).catch(() => {});
+
+            activityState.loading = true;
+            activityState.joined = true;
+            activityState.embedUrl = null;
+            activityState.inviteUrl = null;
+            activityState.title = `${meta.name || meta.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
+            activityState.token = "stremio-host";
+            activityState.isHost = true;
+            activityState.isMirror = false;
+            activityState.maximized = false;
+            ensureTileMountAndRender();
+
+            // Start the cinema session with the selected episode stream
+            const res = await native.startCinemaFromUrl?.(
                 getHostDisplayName(),
+                {
+                    sourceUrl,
+                    title: `${meta.name || meta.title} S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`,
+                    mediaType: "series",
+                    imdbId: meta.id.startsWith("tt") ? mediaId : undefined,
+                    infoHash: epStream.infoHash,
+                    fileIdx,
+                },
                 true,
                 "tunnel"
-            ).catch(() => {});
+            );
+
+            if (res?.snapshot) {
+                showToast?.(hasTorrent
+                    ? "Episodio iniciado con torrent (P2P disponible)"
+                    : "Episodio iniciado (stream directo)"
+                );
+            }
         } catch (err) {
-            console.error("[CinemaCord] Error starting native Stremio session:", err);
-            showToast?.("Error al iniciar la sesión");
+            console.error("[CinemaCord] Error starting native Stremio episode:", err);
+            showToast?.(`Error: ${err instanceof Error ? err.message : "No se pudo iniciar"}`);
+            activityState.loading = false;
+            activityState.joined = false;
+            activityState.token = null;
+            ensureTileMountAndRender();
         }
     };
 

@@ -993,6 +993,10 @@ export async function stremioLibrary(_: IpcMainInvokeEvent) {
     return getStremioLibrary();
 }
 
+export async function stremioGetStreams(_: IpcMainInvokeEvent, type: MediaType, id: string) {
+    return getStreamsForMedia(type, id);
+}
+
 export async function stremioMeta(_: IpcMainInvokeEvent, type: MediaType, id: string) {
     return getMetaDetail(type, id);
 }
