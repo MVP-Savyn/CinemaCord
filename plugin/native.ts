@@ -33,7 +33,12 @@ import {
     stopStremioServiceIfOwned,
     syncAddonsFromStremioAccount
 } from "./nativeStremio";
-import { getTunnelState } from "./nativeTunnel";
+import {
+    getTunnelState,
+    readCloudflareAuthState,
+    setCloudflareTunnelConfigValues,
+    startCloudflareLoginFlow
+} from "./nativeTunnel";
 import type { CinemaMediaInfo, LaunchPhase, LaunchTelemetry, MediaType, StreamShareMode, StremioStreamItem } from "./types";
 
 const FrameAndMedia = [...ImageAndMediaSrc, "frame-src", "child-src"];
@@ -448,7 +453,8 @@ async function startCinemaFromPayloadCore(
         );
 
         if (cancelledLaunchIds.has(id) || id !== activeLaunchId) {
-            roomManager.closeActiveRoom();
+            // Another (newer) playback launch owns the room now. Closing it here
+            // would kill the new room and make viewers see "host ended the session".
             throw new Error(LAUNCH_CANCELLED_ERR);
         }
 
@@ -1003,6 +1009,19 @@ export async function stopTunnel(_: IpcMainInvokeEvent) {
     return getTunnelState();
 }
 
+export async function startCloudflareLogin(_: IpcMainInvokeEvent) {
+    return startCloudflareLoginFlow();
+}
+
+export async function getCloudflareAuthState(_: IpcMainInvokeEvent) {
+    return readCloudflareAuthState();
+}
+
+export async function setCloudflareTunnelConfig(_: IpcMainInvokeEvent, name: string, hostname: string) {
+    setCloudflareTunnelConfigValues(name, hostname);
+    return { ok: true };
+}
+
 export async function startCinemaSession(
     _: IpcMainInvokeEvent,
     hostName: string,
@@ -1070,7 +1089,7 @@ export async function startCinemaSession(
         );
 
         if (cancelledLaunchIds.has(id) || id !== activeLaunchId) {
-            roomManager.closeActiveRoom();
+            // Keep the newer launch's room alive (see startCinemaFromPayloadCore).
             throw new Error(LAUNCH_CANCELLED_ERR);
         }
 

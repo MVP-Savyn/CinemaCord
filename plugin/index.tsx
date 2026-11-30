@@ -6,9 +6,9 @@ import definePlugin, { IconComponent } from "@utils/types";
 import { React, showToast, UserStore } from "@webpack/common";
 
 import { settings } from "./settings";
-import type { CinemaRoomSnapshot, StreamShareMode, StremioServerStatus, TunnelState } from "./types";
+import type { CinemaRoomSnapshot, CloudflareAuthState, StreamShareMode, StremioServerStatus, TunnelState } from "./types";
 
-const CINEMA_LINK_RE = /https?:\/\/(?:[a-z0-9-]+\.trycloudflare\.com|127\.0\.0\.1:\d+)\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?/i;
+const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?/i;
 
 type BridgeEventEntry = {
     seq?: number;
@@ -37,6 +37,9 @@ type NativeApi = {
     getStatus: () => Promise<{ stremio: StremioServerStatus; tunnel: TunnelState; activeRoom: CinemaRoomSnapshot | null; hostSecret: string | null; }>;
     fetchPosterImage: (posterUrl?: string) => Promise<{ base64: string; mime: string; filename: string; } | null>;
     closeCinemaSession: () => Promise<{ ok: boolean; }>;
+    startCloudflareLogin: () => Promise<{ ok: boolean; loginUrl?: string | null; alreadyLoggedIn?: boolean; error?: string | null; }>;
+    getCloudflareAuthState: () => Promise<CloudflareAuthState>;
+    setCloudflareTunnelConfig: (name: string, hostname: string) => Promise<{ ok: boolean; }>;
 };
 
 function getNative(): NativeApi | null {
@@ -53,10 +56,6 @@ const CinemaIcon: IconComponent = ({ height = 20, width = 20, className }) => (
 function getHostDisplayName(): string {
     const user = UserStore?.getCurrentUser?.();
     return user?.globalName || user?.username || "Host";
-}
-
-function getSavedStreamMode(): StreamShareMode {
-    return settings.store.defaultStreamMode === "torrent-direct" ? "torrent-direct" : "tunnel";
 }
 
 function resolveNativeFilePath(file: File): string | null {
@@ -89,7 +88,7 @@ async function launchLocalFileInCall(filePath: string, trigger: "chat" | "voice"
         const res = await native.startCinemaFromLocalFile(
             getHostDisplayName(),
             filePath,
-            Boolean(settings.store.autoStartTunnel)
+            true
         );
         if (res?.snapshot) {
             await applyStartedRoom(res);
@@ -116,16 +115,22 @@ async function pickAndLaunchLocalFile(trigger: "chat" | "voice" = "voice") {
     await launchLocalFileInCall(picked.filePath, trigger);
 }
 
-function openNativeStremio(trigger: "chat" | "voice" = "chat", mode?: StreamShareMode) {
+function openNativeStremio(trigger: "chat" | "voice" = "chat") {
     const native = getNative();
     if (!native) return;
-    const chosenMode = mode || getSavedStreamMode();
+    // El host solo elige la FUENTE. Los espectadores eligen después cómo
+    // conectarse (túnel o P2P), así que la sala siempre publica túnel + torrent.
+    const chosenMode: StreamShareMode = "tunnel";
     settings.store.defaultStreamMode = chosenMode;
     captureActiveChatTargets(trigger);
     void native.setRuntimeOptions?.({
         allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
         streamMode: chosenMode
     }).catch(() => {});
+    void native.setCloudflareTunnelConfig?.(
+        settings.store.cloudflareTunnelName || "",
+        settings.store.cloudflareHostname || ""
+    ).catch(() => {});
 
     // Montar el tile dentro de Discord para que el host vea el estado del stream.
     // Cuando se inicie una sesión real (applyStartedRoom), embedUrl se actualizará
@@ -141,10 +146,11 @@ function openNativeStremio(trigger: "chat" | "voice" = "chat", mode?: StreamShar
     activityState.maximized = false;
     ensureTileMountAndRender();
 
-    // Keep lightweight Cloudflare JSON tunnel even in torrent-direct mode so sync events reach everyone cleanly
+    // El túnel es obligatorio para poder compartir el enlace (y para los
+    // espectadores que elijan túnel), incluso si el host prefiere P2P.
     void native.openExternalStremioWindow?.(
         getHostDisplayName(),
-        chosenMode === "torrent-direct" ? true : Boolean(settings.store.autoStartTunnel),
+        true,
         chosenMode
     ).catch(() => {});
 }
@@ -155,6 +161,117 @@ const MODE_ICONS = {
     local: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>'
 };
 
+let cfAuthPollTimer: number | null = null;
+
+function describeCloudflareAuth(st: CloudflareAuthState | null): string {
+    if (!st?.installed) return "cloudflared no instalado · se descargará al iniciar el túnel";
+    if (!st.loggedIn) return "Sin cuenta · se usará un enlace trycloudflare.com";
+    const name = String(settings.store.cloudflareTunnelName || "").trim();
+    const host = String(settings.store.cloudflareHostname || "").trim();
+    if (name && host) return `Túnel autenticado · ${name} → ${host}`;
+    return "Cuenta conectada · configura nombre y dominio en Ajustes para URL fija";
+}
+
+function createCloudflareAuthRow(): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "cc-cf-row";
+
+    const dot = document.createElement("span");
+    dot.className = "cc-cf-dot";
+
+    const info = document.createElement("div");
+    info.className = "cc-cf-info";
+
+    const label = document.createElement("div");
+    label.className = "cc-cf-label";
+    label.textContent = "Cloudflare";
+
+    const sub = document.createElement("div");
+    sub.className = "cc-cf-sub";
+    sub.textContent = "Comprobando cuenta…";
+
+    info.append(label, sub);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cc-cf-btn";
+    btn.textContent = "Iniciar sesión";
+
+    const apply = (st: CloudflareAuthState | null) => {
+        sub.textContent = describeCloudflareAuth(st);
+        dot.classList.toggle("on", Boolean(st?.loggedIn));
+        dot.classList.toggle("pending", Boolean(st?.pending));
+        btn.disabled = Boolean(st?.loggedIn || st?.pending);
+        btn.textContent = st?.loggedIn ? "Conectado ✓" : st?.pending ? "Esperando…" : "Iniciar sesión";
+    };
+
+    const refresh = async () => {
+        try {
+            const st = await getNative()?.getCloudflareAuthState?.();
+            apply(st ?? null);
+            return st ?? null;
+        } catch {
+            return null;
+        }
+    };
+
+    btn.onclick = async () => {
+        const native = getNative();
+        if (!native?.startCloudflareLogin) {
+            try { showToast?.("CinemaCord: login de Cloudflare no disponible en esta build."); } catch {}
+            return;
+        }
+        btn.disabled = true;
+        btn.textContent = "Abriendo…";
+        try {
+            const res = await native.startCloudflareLogin();
+            if (!res?.ok) {
+                sub.textContent = res?.error || "No se pudo iniciar cloudflared login.";
+                try { showToast?.(`Cloudflare: ${sub.textContent}`); } catch {}
+                btn.disabled = false;
+                btn.textContent = "Reintentar";
+                return;
+            }
+            if (res.alreadyLoggedIn) {
+                await refresh();
+                try { showToast?.("Cloudflare ya está conectado ✓"); } catch {}
+                return;
+            }
+            if (res.loginUrl) {
+                try {
+                    copyWithToast(res.loginUrl, "Enlace de autorización de Cloudflare copiado. Ábrelo si el navegador no se abrió.");
+                } catch {}
+            }
+            sub.textContent = "Esperando autorización en el navegador…";
+            btn.textContent = "Esperando…";
+            if (cfAuthPollTimer !== null) window.clearInterval(cfAuthPollTimer);
+            const startedAt = Date.now();
+            cfAuthPollTimer = window.setInterval(async () => {
+                const st = await refresh();
+                if (st?.loggedIn) {
+                    if (cfAuthPollTimer !== null) window.clearInterval(cfAuthPollTimer);
+                    cfAuthPollTimer = null;
+                    try { showToast?.("Cloudflare conectado ✓ Ya puedes usar un túnel autenticado."); } catch {}
+                } else if (Date.now() - startedAt > 5 * 60_000) {
+                    if (cfAuthPollTimer !== null) window.clearInterval(cfAuthPollTimer);
+                    cfAuthPollTimer = null;
+                    sub.textContent = "La autorización caducó. Pulsa Reintentar.";
+                    btn.disabled = false;
+                    btn.textContent = "Reintentar";
+                }
+            }, 2500);
+        } catch (err) {
+            sub.textContent = err instanceof Error ? err.message : "Error iniciando sesión en Cloudflare.";
+            btn.disabled = false;
+            btn.textContent = "Reintentar";
+        }
+    };
+
+    void refresh();
+    row.append(dot, info, btn);
+    return row;
+}
+
 function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     document.getElementById("cc-url-modal-backdrop")?.remove();
     const backdrop = document.createElement("div");
@@ -164,6 +281,14 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     const card = document.createElement("div");
     card.className = "cc-url-modal cc-mode-modal";
     card.onclick = e => e.stopPropagation();
+
+    const title = document.createElement("div");
+    title.className = "cc-url-modal-title";
+    title.textContent = "¿Qué quieres compartir?";
+
+    const desc = document.createElement("p");
+    desc.className = "cc-url-modal-desc";
+    desc.textContent = "Tú eliges la fuente del contenido. Cada espectador decidirá al unirse si usa el túnel Cloudflare o P2P directo.";
 
     const grid = document.createElement("div");
     grid.className = "cc-mode-grid";
@@ -227,27 +352,15 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
         return btn;
     };
 
-    const optTunnel = makeCard({
-        iconSvg: MODE_ICONS.tunnel,
-        accent: "tunnel",
-        titleText: "Túnel Cloudflare",
-        badgeText: "Más segura",
-        descText: "Compatible con PC, web y móvil. Tu equipo retransmite el vídeo.",
-        onClick: () => {
-            closeModal();
-            openNativeStremio(trigger, "tunnel");
-        }
-    });
-
-    const optTorrent = makeCard({
+    const optStremio = makeCard({
         iconSvg: MODE_ICONS.torrent,
         accent: "torrent",
-        titleText: "P2P directo",
-        badgeText: "Más rápida",
-        descText: "Solo PC con plugin: cada espectador descarga el torrent directo.",
+        titleText: "Stremio",
+        badgeText: "Catálogo online",
+        descText: "Busca películas y series en Stremio. Al unirse, cada espectador elige túnel Cloudflare o P2P directo.",
         onClick: () => {
             closeModal();
-            openNativeStremio(trigger, "torrent-direct");
+            openNativeStremio(trigger);
         }
     });
 
@@ -255,8 +368,8 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
         iconSvg: MODE_ICONS.local,
         accent: "best",
         titleText: "Archivo local",
-        badgeText: "El mejor",
-        descText: "Requiere tener el vídeo en tu PC.",
+        badgeText: "Tu PC",
+        descText: "Selecciona un vídeo de tu ordenador. Los espectadores lo verán por túnel Cloudflare.",
         onClick: () => {
             closeModal();
             void pickAndLaunchLocalFile(trigger);
@@ -264,13 +377,13 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     });
 
     grid.append(
-        makeSectionLabel("Conectar a Stremio"),
-        optTunnel,
-        optTorrent,
-        makeSectionLabel("Archivo en tu PC"),
-        optLocal
+        makeSectionLabel("Fuente del contenido"),
+        optStremio,
+        optLocal,
+        makeSectionLabel("Cuenta de Cloudflare (opcional)"),
+        createCloudflareAuthRow()
     );
-    card.append(grid);
+    card.append(title, desc, grid);
     backdrop.appendChild(card);
     backdrop.onclick = closeModal;
     document.body.appendChild(backdrop);
@@ -805,20 +918,46 @@ function detectInviteMode(roomUrl: string): StreamShareMode {
 
 async function peekRemoteRoomState(roomUrl: string, token: string | null): Promise<(CinemaRoomSnapshot & { closed?: boolean; reason?: string; }) | null> {
     if (!token) return null;
+    let u: URL;
     try {
-        const u = new URL(roomUrl);
-        const resp = await fetch(`${u.origin}/api/room/${encodeURIComponent(token)}/state`, {
-            cache: "no-store",
-            signal: AbortSignal.timeout(5000)
-        });
-        if (resp.status === 404 || resp.status === 410) {
-            return { closed: true, reason: "El host ha terminado la sesión." } as any;
-        }
-        if (!resp.ok) return null;
-        return await resp.json();
+        u = new URL(roomUrl);
     } catch {
         return null;
     }
+    const stateUrl = `${u.origin}/api/room/${encodeURIComponent(token)}/state`;
+    // A single failed request (tunnel warming up, Wi-Fi hiccup) must not make the
+    // viewer believe the host ended the session, so try twice before giving up.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const resp = await fetch(stateUrl, {
+                cache: "no-store",
+                signal: AbortSignal.timeout(attempt === 0 ? 5000 : 8000)
+            });
+            if (resp.status === 404 || resp.status === 410) {
+                const body = await resp.json().catch(() => null) as { reason?: string; error?: string; } | null;
+                if (attempt === 0) {
+                    // The host may be re-registering the room (new tunnel / restart).
+                    await new Promise(r => setTimeout(r, 1200));
+                    continue;
+                }
+                return {
+                    closed: true,
+                    reason: body?.reason || "Esa sesión ya no está disponible. Pide al host que comparta un enlace nuevo."
+                } as any;
+            }
+            if (!resp.ok) {
+                if (attempt === 0) continue;
+                return null;
+            }
+            return await resp.json();
+        } catch {
+            if (attempt === 0) {
+                await new Promise(r => setTimeout(r, 900));
+                continue;
+            }
+        }
+    }
+    return null;
 }
 
 function openTorrentDirectPreJoinModal(
@@ -841,7 +980,7 @@ function openTorrentDirectPreJoinModal(
 
     const desc = document.createElement("p");
     desc.className = "cc-url-modal-desc";
-    desc.textContent = `«${displayTitle}» (host: ${hostName}) comparte solo la información del torrent, no vídeo por túnel Cloudflare. Tu PC se conectará directamente al torrent desde Stremio con soporte para cualquier archivo y OpenSubtitles sincronizados.`;
+    desc.textContent = `Has elegido P2P directo para «${displayTitle}» (host: ${hostName}). Tu PC se conectará al torrent con Stremio Service, sin pasar el vídeo por Cloudflare. Necesitas el plugin CinemaCord y Stremio Service en ejecución.`;
 
     const errEl = document.createElement("div");
     errEl.className = "cc-url-error";
@@ -895,6 +1034,134 @@ function openTorrentDirectPreJoinModal(
     window.addEventListener("keydown", onKey, true);
 }
 
+/**
+ * El host comparte la fuente; el espectador decide cómo conectarse.
+ * Túnel = vídeo retransmitido por el host (IP oculta, funciona en web/móvil).
+ * P2P = el espectador descarga el torrent con su Stremio Service.
+ */
+function openConnectionChoiceModal(
+    displayTitle: string,
+    hostName: string,
+    onTunnel: () => void,
+    onP2p: () => void
+) {
+    document.getElementById("cc-url-modal-backdrop")?.remove();
+    const backdrop = document.createElement("div");
+    backdrop.id = "cc-url-modal-backdrop";
+    backdrop.className = "cc-url-modal-backdrop";
+
+    const card = document.createElement("div");
+    card.className = "cc-url-modal cc-mode-modal";
+    card.onclick = e => e.stopPropagation();
+
+    const title = document.createElement("div");
+    title.className = "cc-url-modal-title";
+    title.textContent = "¿Cómo quieres conectarte?";
+
+    const desc = document.createElement("p");
+    desc.className = "cc-url-modal-desc";
+    desc.textContent = `«${displayTitle}» — host: ${hostName}`;
+
+    const grid = document.createElement("div");
+    grid.className = "cc-mode-grid";
+
+    const closeModal = () => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeModal();
+        }
+    };
+
+    const makeCard = (opts: {
+        iconSvg: string;
+        accent: "tunnel" | "torrent" | "best";
+        titleText: string;
+        badgeText: string;
+        descText: string;
+        onClick: () => void;
+    }) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cc-mode-card cc-mode-card-rich";
+
+        const iconBox = document.createElement("div");
+        iconBox.className = `cc-mode-icon ${opts.accent}`;
+        iconBox.innerHTML = opts.iconSvg;
+
+        const body = document.createElement("div");
+        body.className = "cc-mode-body";
+
+        const head = document.createElement("div");
+        head.className = "cc-mode-card-head";
+
+        const label = document.createElement("span");
+        label.textContent = opts.titleText;
+
+        const badge = document.createElement("span");
+        badge.className = `cc-mode-pill ${opts.accent}`;
+        badge.textContent = opts.badgeText;
+
+        head.append(label, badge);
+
+        const d = document.createElement("div");
+        d.className = "cc-mode-card-desc";
+        d.textContent = opts.descText;
+
+        body.append(head, d);
+        btn.append(iconBox, body);
+        btn.onclick = opts.onClick;
+        return btn;
+    };
+
+    const optTunnel = makeCard({
+        iconSvg: MODE_ICONS.tunnel,
+        accent: "tunnel",
+        titleText: "Túnel Cloudflare",
+        badgeText: "IP oculta",
+        descText: "El vídeo pasa por Cloudflare desde el host. Funciona en PC, web y móvil; tu IP no se expone.",
+        onClick: () => {
+            closeModal();
+            onTunnel();
+        }
+    });
+
+    const optP2p = makeCard({
+        iconSvg: MODE_ICONS.torrent,
+        accent: "torrent",
+        titleText: "P2P directo",
+        badgeText: "Tu conexión",
+        descText: "Tu PC descarga el torrent con Stremio Service. Solo PC con el plugin; más rápido y sin consumir el ancho de banda del host.",
+        onClick: () => {
+            closeModal();
+            onP2p();
+        }
+    });
+
+    grid.append(optTunnel, optP2p);
+    card.append(title, desc, grid);
+    backdrop.appendChild(card);
+    backdrop.onclick = closeModal;
+    document.body.appendChild(backdrop);
+    window.addEventListener("keydown", onKey, true);
+}
+
+function joinTunnelViewer(embedUrl: string, roomUrl: string, token: string | null, title: string) {
+    activityState.joined = true;
+    activityState.embedUrl = embedUrl;
+    activityState.inviteUrl = null;
+    activityState.shareUrl = roomUrl;
+    activityState.title = title || "CinemaCord";
+    activityState.token = token;
+    activityState.isHost = false;
+    activityState.isMirror = false;
+    activityState.maximized = false;
+    ensureTileMountAndRender();
+}
+
 async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
     const match = roomUrl.match(CINEMA_LINK_RE);
     const token = match?.[1] || null;
@@ -924,7 +1191,8 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
 
     const remoteSnap = await peekRemoteRoomState(roomUrl, token);
     if (remoteSnap?.closed) {
-        try { showToast?.(remoteSnap.reason || "El host ha terminado la sesión."); } catch {}
+        const reason = remoteSnap.reason || "Esa sesión ya no está disponible. Pide al host que comparta un enlace nuevo.";
+        try { showToast?.(`CinemaCord: ${reason}`); } catch {}
         if (token) dismissedTokens.add(token);
         activityState.inviteUrl = null;
         activityState.token = null;
@@ -932,41 +1200,48 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
         return;
     }
 
-    const isTorrentDirect = remoteSnap?.streamMode === "torrent-direct" || detectInviteMode(roomUrl) === "torrent-direct";
-    if (!isTorrentDirect) {
-        activityState.joined = true;
-        activityState.embedUrl = embedUrl;
-        activityState.shareUrl = roomUrl;
-        activityState.title = remoteSnap?.media?.title || title;
-        activityState.token = token;
-        activityState.isHost = false;
-        activityState.isMirror = false;
-        activityState.maximized = false;
-        ensureTileMountAndRender();
+    if (!remoteSnap) {
+        // No pudimos verificar la sala (túnel arrancando, red inestable). El
+        // reproductor reintenta por su cuenta; no bloqueamos la entrada.
+        try { showToast?.("CinemaCord: no se pudo verificar la sala, intentando conectar…"); } catch {}
+        joinTunnelViewer(embedUrl, roomUrl, token, title);
         return;
     }
 
-    const displayTitle = remoteSnap?.media?.title || title || "CinemaCord";
-    const hostName = remoteSnap?.hostName || "Host";
-    openTorrentDirectPreJoinModal(displayTitle, hostName, async () => {
-        if (!native?.joinTorrentDirectRoom) {
-            throw new Error("Conector Torrent Directo no disponible en esta build.");
+    const displayTitle = remoteSnap.media?.title || title || "CinemaCord";
+    const hostName = remoteSnap.hostName || "Host";
+
+    // Si el host tiene un torrent (Stremio), el espectador elige conexión.
+    const hasTorrent = Boolean(remoteSnap.media?.infoHash || remoteSnap.media?.magnetUri);
+    if (!hasTorrent) {
+        joinTunnelViewer(embedUrl, roomUrl, token, displayTitle);
+        return;
+    }
+
+    openConnectionChoiceModal(displayTitle, hostName,
+        () => joinTunnelViewer(embedUrl, roomUrl, token, displayTitle),
+        () => {
+            openTorrentDirectPreJoinModal(displayTitle, hostName, async () => {
+                if (!native?.joinTorrentDirectRoom) {
+                    throw new Error("Conector Torrent Directo no disponible en esta build.");
+                }
+                const res = await native.joinTorrentDirectRoom(getHostDisplayName(), roomUrl);
+                if (!res?.snapshot?.localUrl) {
+                    throw new Error("No se pudo iniciar la reproducción local del torrent.");
+                }
+                activityState.joined = true;
+                activityState.embedUrl = `${res.snapshot.localUrl}?embed=1`;
+                activityState.inviteUrl = null;
+                activityState.shareUrl = roomUrl;
+                activityState.title = res.snapshot.media?.title || displayTitle;
+                activityState.token = res.snapshot.token;
+                activityState.isHost = false;
+                activityState.isMirror = true;
+                activityState.maximized = false;
+                ensureTileMountAndRender();
+            });
         }
-        const res = await native.joinTorrentDirectRoom(getHostDisplayName(), roomUrl);
-        if (!res?.snapshot?.localUrl) {
-            throw new Error("No se pudo iniciar la reproducción local del torrent.");
-        }
-        activityState.joined = true;
-        activityState.embedUrl = `${res.snapshot.localUrl}?embed=1`;
-        activityState.inviteUrl = null;
-        activityState.shareUrl = roomUrl;
-        activityState.title = res.snapshot.media?.title || displayTitle;
-        activityState.token = res.snapshot.token;
-        activityState.isHost = false;
-        activityState.isMirror = true;
-        activityState.maximized = false;
-        ensureTileMountAndRender();
-    });
+    );
 }
 
 function registerInviteFromChat(roomUrl: string, title: string, modeHint?: StreamShareMode) {
@@ -1062,16 +1337,13 @@ async function uploadPosterToChannel(channelId: string, posterUrl?: string): Pro
     }
 }
 
-async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, token: string, posterUrl?: string, streamMode: StreamShareMode = "tunnel") {
-    if (!settings.store.autoShareLinkInChat || !shareUrl || !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com(?:\/|$)/i.test(shareUrl)) return;
+async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, token: string, posterUrl?: string, _streamMode: StreamShareMode = "tunnel") {
+    if (!settings.store.autoShareLinkInChat || !shareUrl || !/^https:\/\//i.test(shareUrl)) return;
     if (lastSharedToken === token) return;
 
-    const finalShareUrl = streamMode === "torrent-direct" && !/[?&]mode=torrent\b/i.test(shareUrl)
-        ? `${shareUrl}${shareUrl.includes("?") ? "&" : "?"}mode=torrent`
-        : shareUrl;
-    const msgContent = streamMode === "torrent-direct"
-        ? `🎬 **${finalTitle}** · 🧲 *Torrent Directo (solo plugin PC)*\n[¡Únete por Torrent!](${finalShareUrl})`
-        : `🎬 **${finalTitle}**\n[¡Únete a ver!](${finalShareUrl})`;
+    const finalShareUrl = shareUrl;
+    // Los espectadores eligen túnel o P2P al unirse: no fijamos el modo en el enlace.
+    const msgContent = `🎬 **${finalTitle}**\n[¡Únete a ver!](${finalShareUrl})`;
 
     const candidates = resolveTargetShareChannels();
     for (const channelId of candidates) {
@@ -1170,27 +1442,6 @@ function openUrlLauncherModal() {
     desc.className = "cc-url-modal-desc";
     desc.textContent = "Pega un enlace de sala (/cinema/...) para unirte en la llamada, o una URL directa de vídeo / magnet para emitir como host.";
 
-    let selectedMode: StreamShareMode = getSavedStreamMode();
-    const modeSeg = document.createElement("div");
-    modeSeg.className = "cc-mode-seg";
-    const btnTunnel = document.createElement("button");
-    btnTunnel.type = "button";
-    btnTunnel.className = "cc-mode-seg-btn" + (selectedMode === "tunnel" ? " active" : "");
-    btnTunnel.textContent = "Túnel Cloudflare";
-    const btnTorrent = document.createElement("button");
-    btnTorrent.type = "button";
-    btnTorrent.className = "cc-mode-seg-btn" + (selectedMode === "torrent-direct" ? " active" : "");
-    btnTorrent.textContent = "P2P directo";
-    const syncSeg = (m: StreamShareMode) => {
-        selectedMode = m;
-        settings.store.defaultStreamMode = m;
-        btnTunnel.classList.toggle("active", m === "tunnel");
-        btnTorrent.classList.toggle("active", m === "torrent-direct");
-    };
-    btnTunnel.onclick = () => syncSeg("tunnel");
-    btnTorrent.onclick = () => syncSeg("torrent-direct");
-    modeSeg.append(btnTunnel, btnTorrent);
-
     const input = document.createElement("input");
     input.type = "text";
     input.className = "cc-url-input";
@@ -1258,11 +1509,15 @@ function openUrlLauncherModal() {
             errEl.textContent = "";
             try {
                 captureActiveChatTargets("voice");
+                void native.setCloudflareTunnelConfig?.(
+                    settings.store.cloudflareTunnelName || "",
+                    settings.store.cloudflareHostname || ""
+                ).catch(() => {});
                 const res = await native.startCinemaFromUrl(
                     getHostDisplayName(),
                     { sourceUrl: raw, title: looksLocal ? undefined : "Stream externo" },
-                    looksLocal || selectedMode === "torrent-direct" ? true : Boolean(settings.store.autoStartTunnel),
-                    looksLocal ? "tunnel" : selectedMode
+                    true,
+                    "tunnel"
                 );
                 closeModal();
                 if (res?.snapshot) {
@@ -1289,7 +1544,7 @@ function openUrlLauncherModal() {
     };
 
     actions.append(fileBtn, cancelBtn, submitBtn);
-    card.append(title, desc, modeSeg, input, errEl, actions);
+    card.append(title, desc, input, errEl, actions);
     backdrop.appendChild(card);
     document.body.appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
@@ -1315,8 +1570,8 @@ function injectVoiceCallBarButton() {
         btn.type = "button";
         btn.dataset.cinemacordCallBtn = "1";
         btn.className = "cc-voice-bar-btn";
-        btn.title = "CinemaCord — Abrir Stremio (clic der. introducir URL)";
-        btn.setAttribute("aria-label", "CinemaCord — Abrir Stremio (clic der. introducir URL)");
+        btn.title = "CinemaCord — Elegir fuente (clic der. introducir URL)";
+        btn.setAttribute("aria-label", "CinemaCord — Elegir fuente (clic der. introducir URL)");
         btn.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>';
         btn.onclick = e => {
             e.stopPropagation();
@@ -1571,7 +1826,7 @@ const CinemaChatBarButton: ChatBarButtonFactory = ({ isMainChat }) => {
             style={{ display: "inline-flex" }}
         >
             <ChatBarButton
-                tooltip="CinemaCord — Elegir modo y abrir Stremio (clic der. introducir URL)"
+                tooltip="CinemaCord — Elegir fuente y compartir en la llamada (clic der. introducir URL)"
                 onClick={() => openStreamModeModal("chat")}
             >
                 <CinemaIcon />
@@ -1671,6 +1926,10 @@ export default definePlugin({
         if (tileSyncTimer !== null) {
             clearInterval(tileSyncTimer);
             tileSyncTimer = null;
+        }
+        if (cfAuthPollTimer !== null) {
+            window.clearInterval(cfAuthPollTimer);
+            cfAuthPollTimer = null;
         }
         if (domObserver) {
             domObserver.disconnect();

@@ -3931,40 +3931,84 @@ export function renderCinemaPlayerHtml(params: {
     updateProgressUI();
   }
 
+  function fetchRoomState(tok) {
+    return fetch("/api/room/" + encodeURIComponent(tok) + "/state", { cache: "no-store" });
+  }
+
+  function applySyncedSnapshot(snap, forceJump) {
+    const nextEpoch = Number((snap.hls && snap.hls.epoch) || 0);
+    const prevRev = Number((state.snapshot && state.snapshot.revision) || 0);
+    state.snapshot = snap;
+    state.lastSnapReceivedAtMs = performance.now();
+    state.serverSeeking = false;
+    updateHostLockUI(true);
+    if (!snap.hls || !snap.hls.ready || state.epochLoaded !== nextEpoch) {
+      loadHlsForSnapshot(snap);
+    } else if (forceJump || Number(snap.revision || 0) !== prevRev) {
+      syncVideoToSnapshot(Boolean(forceJump));
+    }
+  }
+
+  /**
+   * Un solo 404 puede ser transitorio (el host está cambiando de sala o el
+   * túnel se está reconectando). Confirmamos antes de cerrar el reproductor
+   * para no mostrar "El host ha terminado la sesión" por error.
+   */
+  async function confirmRoomStillEnded() {
+    const tok = state.snapshot && state.snapshot.token;
+    if (!tok) return true;
+    await new Promise(r => setTimeout(r, 1500));
+    try {
+      const res = await fetchRoomState(tok);
+      if (res.ok) {
+        const snap = await res.json().catch(() => null);
+        if (snap && snap.token && !snap.closed) {
+          applySyncedSnapshot(snap, false);
+          return false;
+        }
+        return true;
+      }
+      if (res.status === 404 || res.status === 410) return true;
+      // 502/503/504 de Cloudflare: el túnel está reconectando, no cerramos.
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async function syncStateFromServer(forceJump) {
     if (state.sessionEnded) return;
     const tok = state.snapshot && state.snapshot.token;
     if (!tok) return;
+
+    let closedReason = null;
     try {
-      const res = await fetch("/api/room/" + encodeURIComponent(tok) + "/state", { cache: "no-store" });
+      const res = await fetchRoomState(tok);
       if (res.status === 404 || res.status === 410) {
-        if (!state.isHost) {
-          const d = await res.json().catch(() => null);
-          showSessionEndedScreen((d && d.reason) || "El host ha terminado la sesión.");
-        }
+        const d = await res.json().catch(() => null);
+        closedReason = (d && (d.reason || d.error)) || "El host ha terminado la sesión.";
+      } else if (!res.ok) {
         return;
-      }
-      if (!res.ok) return;
-      const snap = await res.json().catch(() => null);
-      if (snap && snap.closed) {
-        if (!state.isHost) {
-          showSessionEndedScreen(snap.reason || "El host ha terminado la sesión.");
+      } else {
+        const snap = await res.json().catch(() => null);
+        if (!snap) return;
+        if (snap.closed) {
+          closedReason = snap.reason || "El host ha terminado la sesión.";
+        } else if (!snap.token) {
+          return;
+        } else {
+          applySyncedSnapshot(snap, forceJump);
+          return;
         }
-        return;
       }
-      if (!snap || !snap.token) return;
-      const nextEpoch = Number((snap.hls && snap.hls.epoch) || 0);
-      const prevRev = Number((state.snapshot && state.snapshot.revision) || 0);
-      state.snapshot = snap;
-      state.lastSnapReceivedAtMs = performance.now();
-      state.serverSeeking = false;
-      updateHostLockUI(true);
-      if (!snap.hls || !snap.hls.ready || state.epochLoaded !== nextEpoch) {
-        loadHlsForSnapshot(snap);
-      } else if (forceJump || Number(snap.revision || 0) !== prevRev) {
-        syncVideoToSnapshot(Boolean(forceJump));
-      }
-    } catch {}
+    } catch {
+      return;
+    }
+
+    if (state.isHost || state.sessionEnded) return;
+    if (await confirmRoomStillEnded()) {
+      showSessionEndedScreen(closedReason);
+    }
   }
 
   const requiresPluginForTorrentDirect = Boolean(

@@ -36,5 +36,15 @@ export const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "Último modo elegido por el host: tunnel o torrent-direct",
         default: "tunnel"
+    },
+    cloudflareTunnelName: {
+        type: OptionType.STRING,
+        description: "Túnel autenticado de Cloudflare (opcional). Nombre del túnel; CinemaCord lo crea solo si no existe. Requiere 'Iniciar sesión' en Cloudflare.",
+        default: ""
+    },
+    cloudflareHostname: {
+        type: OptionType.STRING,
+        description: "Dominio público del túnel autenticado (opcional, p. ej. cine.tudominio.com). El dominio debe estar añadido a tu cuenta gratuita de Cloudflare; el DNS se crea automáticamente.",
+        default: ""
     }
 });

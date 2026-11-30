@@ -75,6 +75,23 @@ export class CinemaRoomManager {
     private activeRoomToken: string | null = null;
     private localPort = 0;
     private publicBaseUrl: string | null = null;
+    /** Consecutive 404s from the remote host, used to avoid false "host ended" screens. */
+    private remoteMissStreak = new Map<string, number>();
+
+    /**
+     * Un único 404 del host puede ser transitorio (reinicio del servidor,
+     * túnel reconectando). Exigimos dos fallos seguidos antes de cerrar la
+     * sala espejo y mostrar "El host ha terminado la sesión".
+     */
+    private noteRemoteMiss(room: CinemaRoom, reason?: string): boolean {
+        const streak = (this.remoteMissStreak.get(room.token) || 0) + 1;
+        this.remoteMissStreak.set(room.token, streak);
+        if (streak >= 2) {
+            this.closeRoomByToken(room.token, reason || "El host ha terminado la sesión.");
+            return true;
+        }
+        return false;
+    }
 
     public getClosedReason(token: string): string | null {
         return this.closedRoomReasons.get(token) ?? null;
@@ -154,6 +171,7 @@ export class CinemaRoomManager {
         if (!room) return;
         try { room.remoteHost?.abort.abort(); } catch { /* ignore */ }
         room.remoteHost = null;
+        this.remoteMissStreak.delete(room.token);
         this.closedRoomReasons.set(room.token, reason);
         if (this.closedRoomReasons.size > 60) {
             const oldest = this.closedRoomReasons.keys().next().value;
@@ -569,10 +587,12 @@ export class CinemaRoomManager {
                 signal: AbortSignal.any([remote.abort.signal, AbortSignal.timeout(6000)])
             });
             if (resp.status === 404 || resp.status === 410) {
-                this.closeRoomByToken(room.token, "El host ha terminado la sesión.");
+                const body = await resp.json().catch(() => null) as { reason?: string; } | null;
+                this.noteRemoteMiss(room, body?.reason);
                 return;
             }
             if (!resp.ok) return;
+            this.remoteMissStreak.delete(room.token);
             const snap = await resp.json() as CinemaRoomSnapshot & { closed?: boolean; reason?: string; };
             if (snap?.closed) {
                 this.closeRoomByToken(room.token, snap.reason || "El host ha terminado la sesión.");
@@ -597,11 +617,12 @@ export class CinemaRoomManager {
                     });
                     if (!resp.ok || !resp.body) {
                         if (resp.status === 404 || resp.status === 410) {
-                            this.closeRoomByToken(room.token, "El host ha terminado la sesión.");
-                            return;
+                            if (this.noteRemoteMiss(room, "El host ha terminado la sesión.")) return;
+                            throw new Error(`SSE HTTP ${resp.status}`);
                         }
                         throw new Error(`SSE HTTP ${resp.status}`);
                     }
+                    this.remoteMissStreak.delete(room.token);
                     const decoder = new TextDecoder();
                     let buf = "";
                     for await (const chunk of resp.body as AsyncIterable<Uint8Array>) {

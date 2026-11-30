@@ -190,6 +190,21 @@ export interface TunnelState {
     status: "stopped" | "starting" | "running" | "error";
     error?: string | null;
     binaryInstalled: boolean;
+    /** "quick" = trycloudflare.com URL without account, "named" = authenticated tunnel with your own hostname. */
+    mode?: "quick" | "named";
+}
+
+export interface CloudflareAuthState {
+    /** cloudflared binary available on this machine. */
+    installed: boolean;
+    /** cert.pem exists in ~/.cloudflared (cloudflared login completed). */
+    loggedIn: boolean;
+    certPath: string | null;
+    /** A `cloudflared tunnel login` process is waiting for browser authorization. */
+    pending: boolean;
+    /** Authorization URL to open manually if the browser did not open. */
+    loginUrl: string | null;
+    error?: string | null;
 }
 
 export type LaunchPhase =
