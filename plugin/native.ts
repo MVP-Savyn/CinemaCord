@@ -1352,7 +1352,18 @@ export async function joinTorrentDirectRoom(
     roomUrl: string
 ) {
     await ensureCinemaHttpServer();
-    await startStremioService().catch(() => {});
+
+    // No tragamos el error: si Stremio Service no arranca, fallamos temprano con
+    // un mensaje claro en vez de dejar que resolveStreamPlaybackUrl / warmTorrentStream
+    // lancen un críptico "TypeError: fetch failed" contra 127.0.0.1:11470.
+    const stremio = await startStremioService();
+    if (!stremio.ok) {
+        throw new Error(
+            `No se pudo iniciar Stremio Service: ${stremio.error || "error desconocido"}. ` +
+            "Instala Stremio Service y asegúrate de que está ejecutándose antes de usar Torrent Directo."
+        );
+    }
+
     const snapshot = await roomManager.startViewerMirror(viewerName, roomUrl);
     appendRuntimeLog(`joinTorrentDirectRoom localToken=${snapshot.token} title="${snapshot.media?.title || ""}"`);
     return { snapshot };

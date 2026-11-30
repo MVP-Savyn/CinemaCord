@@ -126,6 +126,21 @@ function openNativeStremio(trigger: "chat" | "voice" = "chat", mode?: StreamShar
         allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
         streamMode: chosenMode
     }).catch(() => {});
+
+    // Montar el tile dentro de Discord para que el host vea el estado del stream.
+    // Cuando se inicie una sesión real (applyStartedRoom), embedUrl se actualizará
+    // automáticamente y el tile mostrará el stream en lugar del spinner de carga.
+    activityState.loading = true;
+    activityState.joined = true;
+    activityState.embedUrl = null;
+    activityState.inviteUrl = null;
+    activityState.title = "Stremio";
+    activityState.token = "stremio-host";
+    activityState.isHost = true;
+    activityState.isMirror = false;
+    activityState.maximized = false;
+    ensureTileMountAndRender();
+
     // Keep lightweight Cloudflare JSON tunnel even in torrent-direct mode so sync events reach everyone cleanly
     void native.openExternalStremioWindow?.(
         getHostDisplayName(),

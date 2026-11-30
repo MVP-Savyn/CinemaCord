@@ -762,6 +762,19 @@ export async function resolveStreamPlaybackUrl(stream: StremioStreamItem): Promi
     const hash = stream.infoHash.toLowerCase();
     const fileIdx = typeof stream.fileIdx === "number" ? stream.fileIdx : 0;
 
+    // Asegurar que Stremio Service está levantado antes de registrar el torrent.
+    // Si no responde, fallar temprano con un mensaje claro en vez de un críptico
+    // "TypeError: fetch failed" al conectar a 127.0.0.1:11470.
+    if (!(await isStremioServerReachable())) {
+        const started = await startStremioService();
+        if (!started.ok) {
+            throw new Error(
+                `Stremio Service no está disponible en ${baseUrl}: ${started.error || "no responde"}. ` +
+                "Instala Stremio Service y vuelve a intentarlo."
+            );
+        }
+    }
+
     // Register torrent with local Stremio streaming server with trackers + public DHT fallback
     const explicitTrackers = (stream.sources || [])
         .filter(s => typeof s === "string" && s.startsWith("tracker:"))
