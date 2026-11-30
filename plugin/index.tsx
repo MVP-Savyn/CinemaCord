@@ -12,7 +12,7 @@ const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\
 
 type BridgeEventEntry = {
     seq?: number;
-    kind?: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel";
+    kind?: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected";
     data?: any;
     error?: string;
 };
@@ -40,6 +40,9 @@ type NativeApi = {
     startCloudflareLogin: () => Promise<{ ok: boolean; loginUrl?: string | null; alreadyLoggedIn?: boolean; error?: string | null; }>;
     getCloudflareAuthState: () => Promise<CloudflareAuthState>;
     setCloudflareTunnelConfig: (name: string, hostname: string) => Promise<{ ok: boolean; }>;
+    startStremioPlaybackDetection: () => Promise<{ ok: boolean; }>;
+    stopStremioPlaybackDetection: () => Promise<{ ok: boolean; }>;
+    getStremioPlaybackStatus: () => Promise<any>;
 };
 
 function getNative(): NativeApi | null {
@@ -1168,6 +1171,189 @@ function openConnectionChoiceModal(
     window.addEventListener("keydown", onKey, true);
 }
 
+/**
+ * Modal para confirmar compartir contenido detectado en Stremio nativo.
+ * Se abre cuando el usuario clica "Compartir en llamada" en el toast.
+ */
+function openStremioShareModal(
+    displayTitle: string,
+    meta: { imdbId?: string; tmdbId?: string; season?: number; episode?: number; fileIdx?: number; infoHash?: string }
+) {
+    document.getElementById("cc-url-modal-backdrop")?.remove();
+    const backdrop = document.createElement("div");
+    backdrop.id = "cc-url-modal-backdrop";
+    backdrop.className = "cc-url-modal-backdrop";
+
+    const card = document.createElement("div");
+    card.className = "cc-url-modal cc-mode-modal";
+    card.onclick = e => e.stopPropagation();
+
+    const title = document.createElement("div");
+    title.className = "cc-url-modal-title";
+    title.textContent = "🎬 Compartir en llamada";
+
+    const desc = document.createElement("p");
+    desc.className = "cc-url-modal-desc";
+    desc.textContent = `Stremio está reproduciendo <b>${displayTitle}</b>. ¿Quieres abrirlo en la llamada de voz para que tus amigos lo vean contigo?`;
+
+    const grid = document.createElement("div");
+    grid.className = "cc-mode-grid";
+
+    const closeModal = () => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeModal();
+        }
+    };
+
+    const makeBtn = (opts: {
+        label: string;
+        variant: "primary" | "secondary";
+        onClick: () => void;
+    }) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `cc-url-btn ${opts.variant}`;
+        btn.textContent = opts.label;
+        btn.onclick = () => {
+            closeModal();
+            opts.onClick();
+        };
+        return btn;
+    };
+
+    const btnShare = makeBtn({
+        label: "Sí, compartir en llamada",
+        variant: "primary",
+        onClick: async () => {
+            const native = getNative();
+            if (!native) return;
+            try {
+                // Start cinema session with detected Stremio content
+                // We'll use the infoHash if available, or try to find the stream by imdbId/tmdbId
+                const mediaInfo: any = {
+                    title: displayTitle,
+                    type: "movie" // default, could be series if season/episode
+                };
+                if (meta.imdbId) mediaInfo.imdbId = meta.imdbId;
+                if (meta.tmdbId) mediaInfo.tmdbId = meta.tmdbId;
+                if (meta.season && meta.episode) {
+                    mediaInfo.type = "series";
+                    mediaInfo.season = meta.season;
+                    mediaInfo.episode = meta.episode;
+                }
+                if (meta.infoHash) mediaInfo.infoHash = meta.infoHash;
+                if (typeof meta.fileIdx === "number") mediaInfo.fileIdx = meta.fileIdx;
+
+                // Open Stremio window and start tunnel
+                captureActiveChatTargets("voice");
+                void native.setRuntimeOptions?.({
+                    allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+                    streamMode: "tunnel"
+                }).catch(() => {});
+                void native.setCloudflareTunnelConfig?.(
+                    settings.store.cloudflareTunnelName || "",
+                    settings.store.cloudflareHostname || ""
+                ).catch(() => {});
+
+                activityState.loading = true;
+                activityState.joined = true;
+                activityState.embedUrl = null;
+                activityState.inviteUrl = null;
+                activityState.title = displayTitle;
+                activityState.token = "stremio-host";
+                activityState.isHost = true;
+                activityState.isMirror = false;
+                activityState.maximized = false;
+                ensureTileMountAndRender();
+
+                await native.openExternalStremioWindow?.(
+                    getHostDisplayName(),
+                    true, // ensurePublicTunnel
+                    "tunnel"
+                ).catch(() => {});
+            } catch (err) {
+                console.error("[CinemaCord] Error starting Stremio share:", err);
+                showToast?.("Error al iniciar la sesión de cine");
+            }
+        }
+    });
+
+    const btnCancel = makeBtn({
+        label: "Cancelar",
+        variant: "secondary",
+        onClick: () => {}
+    });
+
+    grid.append(btnShare, btnCancel);
+    card.append(title, desc, grid);
+    backdrop.appendChild(card);
+    backdrop.onclick = closeModal;
+    document.body.appendChild(backdrop);
+    window.addEventListener("keydown", onKey, true);
+}
+
+/**
+ * Toast modal para detectar reproducción en Stremio nativo.
+ * Se auto-cierra tras 15s o al clicar fuera.
+ */
+function showStremioPlaybackToast(
+    fullTitle: string,
+    meta: { imdbId?: string; tmdbId?: string; season?: number; episode?: number; fileIdx?: number; infoHash?: string }
+) {
+    // Avoid spamming if another toast is already showing
+    if (document.getElementById("cc-stremio-toast-backdrop")) return;
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "cc-stremio-toast-backdrop";
+    backdrop.className = "cc-url-modal-backdrop";
+    backdrop.style.zIndex = "9999";
+
+    const card = document.createElement("div");
+    card.className = "cc-url-modal cc-mode-modal cc-stremio-toast";
+    card.onclick = e => e.stopPropagation();
+
+    const title = document.createElement("div");
+    title.className = "cc-url-modal-title";
+    title.textContent = "🎬 Stremio detectado";
+
+    const desc = document.createElement("p");
+    desc.className = "cc-url-modal-desc";
+    desc.innerHTML = `Reproduciendo <b>${fullTitle}</b>. ¿Compartir en la llamada?`;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cc-url-btn primary";
+    btn.textContent = "Compartir en llamada";
+    btn.onclick = () => {
+        backdrop.remove();
+        openStremioShareModal(fullTitle, meta);
+    };
+
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "cc-url-btn secondary";
+    dismiss.textContent = "Ignorar";
+    dismiss.onclick = () => backdrop.remove();
+
+    const actions = document.createElement("div");
+    actions.className = "cc-url-actions";
+    actions.style.marginTop = "12px";
+    actions.append(btn, dismiss);
+
+    card.append(title, desc, actions);
+    backdrop.appendChild(card);
+    document.body.appendChild(backdrop);
+
+    // Auto-dismiss after 15s
+    setTimeout(() => backdrop.remove(), 15000);
+    backdrop.onclick = () => backdrop.remove();
+}
+
 function joinTunnelViewer(embedUrl: string, roomUrl: string, token: string | null, title: string) {
     activityState.joined = true;
     activityState.embedUrl = embedUrl;
@@ -1443,6 +1629,17 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
             activityState.maximized = false;
             ensureTileMountAndRender();
         }
+    } else if (entry.kind === "stremio-playback-detected" && entry.data) {
+        // Stremio native app started playback -> offer to share in call
+        const { title, type, imdbId, tmdbId, season, episode, fileIdx, infoHash } = entry.data;
+        const displayTitle = title || "Contenido en Stremio";
+        const episodeStr = season && episode ? ` S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}` : "";
+        const fullTitle = `${displayTitle}${episodeStr}`;
+
+        // Show modal toast with action button to share (auto-dismisses after 15s)
+        try {
+            showStremioPlaybackToast(fullTitle, { imdbId, tmdbId, season, episode, fileIdx, infoHash });
+        } catch {}
     }
 }
 
@@ -1930,6 +2127,9 @@ export default definePlugin({
             }
         }).catch(() => {});
 
+        // Start Stremio playback detection (auto-detect play in native Stremio app)
+        getNative()?.startStremioPlaybackDetection?.().catch(() => {});
+
         bridgePollTimer = window.setInterval(async () => {
             try {
                 const evs = await getNative()?.pollBridgeEvents?.(lastHandledBridgeSeq);
@@ -1970,6 +2170,9 @@ export default definePlugin({
             window.clearInterval(cfAuthPollTimer);
             cfAuthPollTimer = null;
         }
+        // Stop Stremio playback detection
+        getNative()?.stopStremioPlaybackDetection?.().catch(() => {});
+
         if (domObserver) {
             domObserver.disconnect();
             domObserver = null;

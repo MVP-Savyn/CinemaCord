@@ -23,6 +23,7 @@ import {
     getMetaDetail,
     getStreamsForMedia,
     getStremioLibrary,
+    getStremioPlaybackInfo,
     getStremioServerUrl,
     getStremioStatus,
     loginStremioAccount,
@@ -39,7 +40,7 @@ import {
     setCloudflareTunnelConfigValues,
     startCloudflareLoginFlow
 } from "./nativeTunnel";
-import type { CinemaMediaInfo, LaunchPhase, LaunchTelemetry, MediaType, StreamShareMode, StremioStreamItem } from "./types";
+import type { CinemaMediaInfo, LaunchPhase, LaunchTelemetry, MediaType, StreamShareMode, StremioPlaybackInfo, StremioStreamItem } from "./types";
 
 const FrameAndMedia = [...ImageAndMediaSrc, "frame-src", "child-src"];
 CspPolicies["*.trycloudflare.com"] = FrameAndMedia;
@@ -178,9 +179,9 @@ function ensureStremioSessionCorsBypass(stremioSes?: any) {
         // ignore if Electron session webRequest is unavailable
     }
 }
-const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }> = [];
+const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected"; data?: unknown; error?: string; }> = [];
 
-function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }) {
+function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected"; data?: unknown; error?: string; }) {
     bridgeSeq += 1;
     const entry = { seq: bridgeSeq, ...ev };
     bridgeEvents.push(entry);
@@ -1429,5 +1430,94 @@ export async function closeCinemaSession(_: IpcMainInvokeEvent) {
     try { activeLaunchAbort?.abort(); } catch {}
     roomManager.closeActiveRoom();
     stopStremioServiceIfOwned();
+    stopStremioPlaybackPolling();
     return { ok: true };
+}
+
+/* ============================================================================
+ * Stremio Playback Detection (Auto-detect play in native Stremio app)
+ * Polls /playback endpoint and emits "stremio-playback-detected" bridge event
+ * ==========================================================================*/
+
+let stremioPlaybackPollTimer: NodeJS.Timeout | null = null;
+let lastDetectedPlaybackKey: string | null = null;
+const STREMIO_PLAYBACK_POLL_INTERVAL_MS = 4000; // 4 seconds
+
+function generatePlaybackKey(info: StremioPlaybackInfo): string {
+    const parts = [
+        info.title || "",
+        info.type || "",
+        info.imdbId || "",
+        info.tmdbId || "",
+        String(info.season ?? ""),
+        String(info.episode ?? ""),
+        String(info.fileIdx ?? ""),
+        info.infoHash || ""
+    ];
+    return parts.filter(Boolean).join("|");
+}
+
+async function pollStremioPlaybackOnce(): Promise<void> {
+    try {
+        const info = await getStremioPlaybackInfo();
+        if (!info) {
+            // No playback - reset last detected key so we can detect next play
+            lastDetectedPlaybackKey = null;
+            return;
+        }
+
+        const key = generatePlaybackKey(info);
+        if (key === lastDetectedPlaybackKey) return; // Already notified for this playback
+
+        lastDetectedPlaybackKey = key;
+
+        // Emit bridge event for plugin to show toast
+        pushBridgeEvent({
+            kind: "stremio-playback-detected",
+            data: {
+                title: info.title,
+                type: info.type,
+                imdbId: info.imdbId,
+                tmdbId: info.tmdbId,
+                season: info.season,
+                episode: info.episode,
+                fileIdx: info.fileIdx,
+                infoHash: info.infoHash,
+                progress: info.progress,
+                timestamp: info.timestamp
+            }
+        });
+    } catch (err) {
+        // Silent fail - Stremio might not be running or endpoint changed
+    }
+}
+
+function startStremioPlaybackPolling(): void {
+    if (stremioPlaybackPollTimer) return; // Already running
+    lastDetectedPlaybackKey = null;
+    stremioPlaybackPollTimer = setInterval(pollStremioPlaybackOnce, STREMIO_PLAYBACK_POLL_INTERVAL_MS);
+    // Run once immediately
+    pollStremioPlaybackOnce();
+}
+
+function stopStremioPlaybackPolling(): void {
+    if (stremioPlaybackPollTimer) {
+        clearInterval(stremioPlaybackPollTimer);
+        stremioPlaybackPollTimer = null;
+    }
+    lastDetectedPlaybackKey = null;
+}
+
+export async function startStremioPlaybackDetection(_: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    startStremioPlaybackPolling();
+    return { ok: true };
+}
+
+export async function stopStremioPlaybackDetection(_: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    stopStremioPlaybackPolling();
+    return { ok: true };
+}
+
+export async function getStremioPlaybackStatus(_: IpcMainInvokeEvent): Promise<StremioPlaybackInfo | null> {
+    return getStremioPlaybackInfo();
 }

@@ -83,6 +83,22 @@ export interface StremioServerStatus {
     loggedInEmail?: string | null;
 }
 
+export interface StremioPlaybackInfo {
+    playing: boolean;
+    title?: string;
+    type?: "movie" | "series";
+    imdbId?: string;
+    tmdbId?: string;
+    season?: number;
+    episode?: number;
+    fileIdx?: number;
+    infoHash?: string;
+    progress?: number; // 0-1
+    speed?: number; // playback speed
+    volume?: number;
+    timestamp?: number; // current position in seconds
+}
+
 export interface AudioTrackMeta {
     index: number;
     streamIndex: number;

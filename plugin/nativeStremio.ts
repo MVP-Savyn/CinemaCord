@@ -9,6 +9,7 @@ import type {
     StremioAddonManifest,
     StremioCatalogItem,
     StremioMetaDetail,
+    StremioPlaybackInfo,
     StremioServerStatus,
     StremioStreamItem,
     StremioSubtitleItem
@@ -233,6 +234,26 @@ export async function getStremioStatus(): Promise<StremioServerStatus> {
         addonsCount: addons.length,
         loggedInEmail: config.email || null
     };
+}
+
+/**
+ * Obtiene información de reproducción actual de Stremio Service.
+ * Endpoint no documentado pero usado por la app: GET /playback
+ * Devuelve { playing: boolean, title, type, imdbId, tmdbId, season, episode, fileIdx, infoHash, progress, speed, volume, timestamp }
+ */
+export async function getStremioPlaybackInfo(): Promise<StremioPlaybackInfo | null> {
+    const baseUrl = getStremioServerUrl();
+    try {
+        const data = await fetchJson<StremioPlaybackInfo & { playing?: boolean; }>(
+            `${baseUrl}/playback`,
+            undefined,
+            3000
+        );
+        if (!data || data.playing !== true) return null;
+        return data;
+    } catch {
+        return null;
+    }
 }
 
 export async function loginStremioAccount(email: string, password: string): Promise<{ ok: boolean; email?: string; addonsCount?: number; error?: string; }> {
