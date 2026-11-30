@@ -443,6 +443,44 @@
     color: rgba(236, 232, 255, 0.78);
 }
 
+.cc-mode-card-primary {
+    border-color: rgba(110, 76, 240, 0.55) !important;
+    background: linear-gradient(135deg, rgba(110, 76, 240, 0.18), rgba(139, 110, 255, 0.12)) !important;
+    box-shadow: 0 0 0 1px rgba(110, 76, 240, 0.25) inset;
+}
+.cc-mode-card-primary:hover {
+    border-color: rgba(196, 181, 253, 0.7) !important;
+    background: linear-gradient(135deg, rgba(110, 76, 240, 0.28), rgba(139, 110, 255, 0.18)) !important;
+    transform: translateY(-1px);
+    box-shadow: 0 4px 16px rgba(110, 76, 240, 0.25);
+}
+
+.cc-badge-primary {
+    background: linear-gradient(135deg, #6e4cf0, #8b6eff) !important;
+    color: #fff !important;
+    border-color: transparent !important;
+    box-shadow: 0 0 0 1px rgba(110, 76, 240, 0.3) inset;
+    font-weight: 700 !important;
+}
+
+.cc-badge-secondary {
+    background: rgba(255, 255, 255, 0.08) !important;
+    color: rgba(236, 232, 255, 0.85) !important;
+    border-color: rgba(255, 255, 255, 0.15) !important;
+    font-weight: 600 !important;
+}
+
+.cc-url-modal-hint {
+    font-size: 11px;
+    line-height: 1.35;
+    color: rgba(196, 181, 253, 0.7);
+    margin: 0 0 8px;
+    padding: 8px 10px;
+    background: rgba(110, 76, 240, 0.08);
+    border: 1px solid rgba(110, 76, 240, 0.15);
+    border-radius: 8px;
+}
+
 .cc-mode-seg {
     display: grid;
     grid-template-columns: 1fr 1fr;

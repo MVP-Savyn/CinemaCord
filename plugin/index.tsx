@@ -1045,8 +1045,8 @@ function openTorrentDirectPreJoinModal(
 
 /**
  * El host comparte la fuente; el espectador decide cómo conectarse.
- * Túnel = vídeo retransmitido por el host (IP oculta, funciona en web/móvil).
- * P2P = el espectador descarga el torrent con su Stremio Service.
+ * Túnel = vídeo retransmitido por el host (IP oculta, funciona en web/móvil). — RECOMENDADO
+ * P2P = el espectador descarga el torrent con su Stremio Service. — AVANZADO
  */
 function openConnectionChoiceModal(
     displayTitle: string,
@@ -1071,6 +1071,10 @@ function openConnectionChoiceModal(
     desc.className = "cc-url-modal-desc";
     desc.textContent = `«${displayTitle}» — host: ${hostName}`;
 
+    const hint = document.createElement("p");
+    hint.className = "cc-url-modal-hint";
+    hint.textContent = "Recomendado: Túnel Cloudflare (funciona en todo dispositivo, IP oculta). P2P solo si el túnel falla o quieres ahorrar ancho de banda al host.";
+
     const grid = document.createElement("div");
     grid.className = "cc-mode-grid";
 
@@ -1090,12 +1094,14 @@ function openConnectionChoiceModal(
         accent: "tunnel" | "torrent" | "best";
         titleText: string;
         badgeText: string;
+        badgeClass?: string;
         descText: string;
+        primary?: boolean;
         onClick: () => void;
     }) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "cc-mode-card cc-mode-card-rich";
+        btn.className = "cc-mode-card cc-mode-card-rich" + (opts.primary ? " cc-mode-card-primary" : "");
 
         const iconBox = document.createElement("div");
         iconBox.className = `cc-mode-icon ${opts.accent}`;
@@ -1111,7 +1117,7 @@ function openConnectionChoiceModal(
         label.textContent = opts.titleText;
 
         const badge = document.createElement("span");
-        badge.className = `cc-mode-pill ${opts.accent}`;
+        badge.className = `cc-mode-pill ${opts.accent} ${opts.badgeClass || ""}`;
         badge.textContent = opts.badgeText;
 
         head.append(label, badge);
@@ -1130,8 +1136,10 @@ function openConnectionChoiceModal(
         iconSvg: MODE_ICONS.tunnel,
         accent: "tunnel",
         titleText: "Túnel Cloudflare",
-        badgeText: "IP oculta",
-        descText: "El vídeo pasa por Cloudflare desde el host. Funciona en PC, web y móvil; tu IP no se expone.",
+        badgeText: "Recomendado",
+        badgeClass: "cc-badge-primary",
+        descText: "El vídeo pasa por Cloudflare desde el host. Funciona en PC, web y móvil; tu IP no se expone. Sin configurar nada.",
+        primary: true,
         onClick: () => {
             closeModal();
             onTunnel();
@@ -1142,8 +1150,10 @@ function openConnectionChoiceModal(
         iconSvg: MODE_ICONS.torrent,
         accent: "torrent",
         titleText: "P2P directo",
-        badgeText: "Tu conexión",
-        descText: "Tu PC descarga el torrent con Stremio Service. Solo PC con el plugin; más rápido y sin consumir el ancho de banda del host.",
+        badgeText: "Avanzado",
+        badgeClass: "cc-badge-secondary",
+        descText: "Tu PC descarga el torrent con Stremio Service. Solo PC con el plugin; útil si el túnel falla o para ahorrar ancho de banda al host.",
+        primary: false,
         onClick: () => {
             closeModal();
             onP2p();
@@ -1151,7 +1161,7 @@ function openConnectionChoiceModal(
     });
 
     grid.append(optTunnel, optP2p);
-    card.append(title, desc, grid);
+    card.append(title, desc, hint, grid);
     backdrop.appendChild(card);
     backdrop.onclick = closeModal;
     document.body.appendChild(backdrop);
@@ -1223,12 +1233,18 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
     // Si el host tiene un torrent (Stremio), el espectador elige conexión.
     const hasTorrent = Boolean(remoteSnap.media?.infoHash || remoteSnap.media?.magnetUri);
     if (!hasTorrent) {
+        // Sin torrent: directo a túnel (única opción posible)
+        try { showToast?.("CinemaCord: conectando por túnel Cloudflare…"); } catch {}
         joinTunnelViewer(embedUrl, roomUrl, token, displayTitle);
         return;
     }
 
+    // Con torrent: mostramos modal con túnel como opción principal
     openConnectionChoiceModal(displayTitle, hostName,
-        () => joinTunnelViewer(embedUrl, roomUrl, token, displayTitle),
+        () => {
+            try { showToast?.("CinemaCord: conectando por túnel Cloudflare…"); } catch {}
+            joinTunnelViewer(embedUrl, roomUrl, token, displayTitle);
+        },
         () => {
             openTorrentDirectPreJoinModal(displayTitle, hostName, async () => {
                 if (!native?.joinTorrentDirectRoom) {
@@ -1238,6 +1254,7 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
                 if (!res?.snapshot?.localUrl) {
                     throw new Error("No se pudo iniciar la reproducción local del torrent.");
                 }
+                try { showToast?.("CinemaCord: conectado por P2P directo (torrent)"); } catch {}
                 activityState.joined = true;
                 activityState.embedUrl = `${res.snapshot.localUrl}?embed=1`;
                 activityState.inviteUrl = null;
