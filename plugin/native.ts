@@ -493,7 +493,7 @@ async function startCinemaFromPayloadCore(
 
 function cancelActiveLaunchSilently() {
     const activeRoom = roomManager.getActiveRoom();
-    const alreadyStreaming = Boolean(activeRoom?.pipeline.getSessionInfo()?.ready && !currentTelemetry.active);
+    const alreadyStreaming = Boolean(activeRoom?.pipeline?.getSessionInfo()?.ready && !currentTelemetry.active);
     if (alreadyStreaming) {
         appendRuntimeLog("Stremio Web closed by user -> keeping active cinema room running");
         return;

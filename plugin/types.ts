@@ -173,6 +173,9 @@ export interface CinemaRoomSnapshot {
     isMirror?: boolean;
     media: CinemaMediaInfo | null;
     hls: HlsSessionInfo | null;
+    /** URL del proxy directo (para espejos torrent-direct sin FFmpeg).
+     *  Si existe, el reproductor usará mux.js para transmuxear MPEG-TS → fMP4. */
+    proxyUrl?: string | null;
     paused: boolean;
     baseTimeSec: number;
     expectedTimeSec: number;

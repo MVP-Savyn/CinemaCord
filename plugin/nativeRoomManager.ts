@@ -35,7 +35,9 @@ export interface CinemaRoom {
     isMirror?: boolean;
     remoteHost?: RemoteHostSync | null;
     media: CinemaMediaInfo | null;
-    pipeline: SharedHlsPipeline;
+    pipeline?: SharedHlsPipeline;
+    /** URL directa del stream de Stremio Service (para espejos torrent-direct sin FFmpeg) */
+    proxyUrl?: string;
     paused: boolean;
     baseTimeSec: number;
     playbackRate: number;
@@ -185,7 +187,7 @@ export class CinemaRoomManager {
                 try { client.res.end(); } catch { /* ignore */ }
             }
         }, 120);
-        room.pipeline.stop();
+        room.pipeline?.stop();
         this.rooms.delete(room.token);
         if (this.activeRoomToken === room.token) {
             this.activeRoomToken = null;
@@ -202,7 +204,7 @@ export class CinemaRoomManager {
         const nowMs = Date.now();
         const localUrl = `http://127.0.0.1:${this.localPort}/cinema/${room.token}`;
         const publicUrl = this.publicBaseUrl ? `${this.publicBaseUrl}/cinema/${room.token}` : null;
-        const rawHls = room.pipeline.getSessionInfo();
+        const rawHls = room.pipeline?.getSessionInfo();
         const hls = rawHls
             ? {
                 ...rawHls,
@@ -221,6 +223,7 @@ export class CinemaRoomManager {
             isMirror: Boolean(room.isMirror),
             media: room.media,
             hls,
+            proxyUrl: room.proxyUrl ? `/proxy/${room.token}` : undefined,
             paused: room.paused,
             baseTimeSec: Number(room.baseTimeSec.toFixed(3)),
             expectedTimeSec: Number(this.computeExpectedTime(room, nowMs).toFixed(3)),
@@ -267,7 +270,7 @@ export class CinemaRoomManager {
                 url: `/subs/${room.token}/ext/${subId}.vtt`
             };
         });
-        room.pipeline.setExternalSubtitles(externalTracks);
+        room.pipeline?.setExternalSubtitles(externalTracks);
     }
 
     private attachSubsAsync(room: CinemaRoom, media: { type: "movie" | "series"; id: string; }, sourceUrl: string) {
@@ -332,7 +335,7 @@ export class CinemaRoomManager {
         const subsPromise = this.attachSubsAsync(room, media, sourceUrl);
 
         onStage?.("probing");
-        const hlsInfo = await room.pipeline.start(sourceUrl, 0, undefined, signal);
+        const hlsInfo = await room.pipeline!.start(sourceUrl, 0, undefined, signal);
         if (signal?.aborted) throw new Error("__CINEMACORD_CANCELLED__");
 
         const quickSubs = await Promise.race([
@@ -422,7 +425,6 @@ export class CinemaRoomManager {
 
         this.closeActiveRoom();
         const localToken = generateToken(10);
-        const pipeline = new SharedHlsPipeline();
         const remoteClockOffsetMs = Date.now() - Number(hostSnap.serverNowMs || Date.now());
         const remoteSync: RemoteHostSync = {
             origin,
@@ -435,6 +437,11 @@ export class CinemaRoomManager {
             seekInFlight: false,
             seekQueued: false
         };
+
+        // Para torrent-direct: NO creamos pipeline HLS (requiere FFmpeg).
+        // En su lugar, guardamos la URL del Stremio Service y hacemos proxy directo.
+        // El reproductor web hará transmuxeo MPEG-TS → fMP4 via mux.js (sin FFmpeg nativo).
+        const isTorrentDirectMirror = hostSnap.streamMode === "torrent-direct";
 
         const room: CinemaRoom = {
             token: localToken,
@@ -451,7 +458,8 @@ export class CinemaRoomManager {
                 fileIdx: hash ? fileIdx : hostSnap.media.fileIdx,
                 trackers
             },
-            pipeline,
+            pipeline: isTorrentDirectMirror ? undefined : new SharedHlsPipeline(),
+            proxyUrl: isTorrentDirectMirror ? localSourceUrl : undefined,
             paused: Boolean(hostSnap.paused),
             baseTimeSec: this.computeRemoteExpected(remoteSync, hostSnap),
             playbackRate: Number(hostSnap.playbackRate || 1),
@@ -462,10 +470,14 @@ export class CinemaRoomManager {
             clients: new Map(),
             externalSubMap: new Map()
         };
-        pipeline.setCursorProvider(() => ({
-            cursorSec: this.computeExpectedTime(room),
-            paused: room.paused
-        }));
+
+        if (!isTorrentDirectMirror) {
+            const pipeline = room.pipeline!;
+            pipeline.setCursorProvider(() => ({
+                cursorSec: this.computeExpectedTime(room),
+                paused: room.paused
+            }));
+        }
         this.rooms.set(localToken, room);
         this.activeRoomToken = localToken;
 
@@ -474,6 +486,40 @@ export class CinemaRoomManager {
             { type: room.media!.type, id: room.media!.id },
             localSourceUrl
         );
+
+        if (isTorrentDirectMirror) {
+            // No hay pipeline HLS: el stream se sirve directo via proxy en nativeServer.ts
+            // Esperamos subtítulos y sincronizamos reloj con el host remoto.
+            const quickSubs = await Promise.race([
+                subsPromise,
+                new Promise<null>(resolve => setTimeout(() => resolve(null), 1500))
+            ]);
+            if (quickSubs) {
+                this.populateRoomExternalSubs(room, quickSubs);
+            } else {
+                void subsPromise.then(subs => {
+                    if (!subs.length || this.getRoom(room.token) !== room) return;
+                    this.populateRoomExternalSubs(room, subs);
+                    room.revision += 1;
+                    this.broadcast(room, "state", this.getSnapshot(room));
+                });
+            }
+
+            // Reloj inicial sincronizado con host remoto
+            room.baseTimeSec = this.computeRemoteExpected(remoteSync, hostSnap);
+            room.updatedAtMs = Date.now();
+            room.revision += 1;
+
+            this.startRemoteSseRelay(room);
+            return this.getSnapshot(room);
+        }
+
+        // --- Modo túnel (host normal) con pipeline HLS ---
+        const pipeline = room.pipeline!;
+        pipeline.setCursorProvider(() => ({
+            cursorSec: this.computeExpectedTime(room),
+            paused: room.paused
+        }));
 
         const initialTargetSec = this.computeRemoteExpected(remoteSync, hostSnap);
         const hlsInfo = await pipeline.start(localSourceUrl, initialTargetSec, undefined, signal);
@@ -509,11 +555,12 @@ export class CinemaRoomManager {
     }
 
     private needsMirrorPipelineSeek(room: CinemaRoom, targetSec: number): boolean {
-        const hls = room.pipeline.getSessionInfo();
+        if (!room.pipeline) return true;
+        const hls = room.pipeline!.getSessionInfo();
         if (!hls) return true;
         if (hls.mode === "direct-play") return false;
-        if (room.pipeline.isSuspendedIdlePaused()) return true;
-        const avail = room.pipeline.getAvailableRangeSec();
+        if (room.pipeline!.isSuspendedIdlePaused()) return true;
+        const avail = room.pipeline!.getAvailableRangeSec();
         if (targetSec < avail.minSec - 0.5) return true;
         if (!avail.ended && targetSec > avail.maxSec + 2.5) return true;
         if (avail.ended && targetSec > avail.maxSec + 0.5) return true;
@@ -534,7 +581,7 @@ export class CinemaRoomManager {
                     remote.seekQueued = false;
                     const targetSec = this.computeRemoteExpected(remote);
                     this.broadcast(room, "seeking", { targetSec });
-                    const res = await room.pipeline.seek(targetSec);
+                    const res = await room.pipeline!.seek(targetSec);
                     if (!res || this.getRoom(room.token) !== room || remote.abort.signal.aborted) break;
                     const latest = remote.latestRemoteSnap;
                     room.paused = Boolean(latest?.paused);
@@ -677,7 +724,7 @@ export class CinemaRoomManager {
                                     room.updatedAtMs = Date.now();
                                     const tickSnap = this.getSnapshot(room);
                                     this.broadcast(room, "tick", {
-                                        epoch: room.pipeline.getSessionInfo()?.epoch || 0,
+                                        epoch: room.pipeline!.getSessionInfo()?.epoch || 0,
                                         expectedTimeSec: tickSnap.expectedTimeSec,
                                         paused: tickSnap.paused,
                                         playbackRate: tickSnap.playbackRate,
@@ -718,7 +765,7 @@ export class CinemaRoomManager {
             sourceUrl
         };
         room.externalSubMap.clear();
-        const hlsInfo = await room.pipeline.start(sourceUrl, 0);
+        const hlsInfo = await room.pipeline!.start(sourceUrl, 0);
         room.paused = false;
         room.baseTimeSec = hlsInfo.startOffsetSec;
         room.updatedAtMs = Date.now();
@@ -749,7 +796,7 @@ export class CinemaRoomManager {
         const currentExpected = this.computeExpectedTime(room, nowMs);
 
         if (action === "host_tick") {
-            const hls = room.pipeline.getSessionInfo();
+            const hls = room.pipeline!.getSessionInfo();
             if (typeof payload.epoch === "number" && hls && payload.epoch !== hls.epoch) {
                 return this.getSnapshot(room);
             }
@@ -778,7 +825,7 @@ export class CinemaRoomManager {
                 room.baseTimeSec = currentExpected;
                 room.updatedAtMs = nowMs;
                 this.broadcast(room, "seeking", { targetSec: currentExpected });
-                const res = await room.pipeline.switchAudio(audioIdx, currentExpected);
+                const res = await room.pipeline!.switchAudio(audioIdx, currentExpected);
                 if (!res) return this.getSnapshot(room);
                 room.baseTimeSec = res.startOffsetSec;
                 room.updatedAtMs = Date.now();
@@ -787,12 +834,12 @@ export class CinemaRoomManager {
                 return this.getSnapshot(room);
             }
         } else if (action === "compat_transcode") {
-            const hls = room.pipeline.getSessionInfo();
-            if (!room.pipeline.isCompatForced() && hls && hls.mode !== "transcode-1080p" && room.media?.sourceUrl) {
+            const hls = room.pipeline!.getSessionInfo();
+            if (!room.pipeline!.isCompatForced() && hls && hls.mode !== "transcode-1080p" && room.media?.sourceUrl) {
                 room.baseTimeSec = currentExpected;
                 room.updatedAtMs = nowMs;
                 this.broadcast(room, "seeking", { targetSec: currentExpected });
-                const compatRes = await room.pipeline.forceCompatMode(currentExpected);
+                const compatRes = await room.pipeline!.forceCompatMode(currentExpected);
                 if (!compatRes) return this.getSnapshot(room);
                 room.baseTimeSec = compatRes.startOffsetSec;
                 room.updatedAtMs = Date.now();
@@ -804,11 +851,11 @@ export class CinemaRoomManager {
             const playAt = typeof payload.timeSec === "number" && Number.isFinite(payload.timeSec)
                 ? Math.max(0, payload.timeSec)
                 : currentExpected;
-            if (room.pipeline.isSuspendedIdlePaused() && room.media?.sourceUrl) {
-                const avail = room.pipeline.getAvailableRangeSec();
+            if (room.pipeline!.isSuspendedIdlePaused() && room.media?.sourceUrl) {
+                const avail = room.pipeline!.getAvailableRangeSec();
                 const hasAhead = avail.ended || (avail.maxSec - playAt >= 20);
                 if (!hasAhead) {
-                    const seekRes = await room.pipeline.seek(playAt);
+                    const seekRes = await room.pipeline!.seek(playAt);
                     if (!seekRes) return this.getSnapshot(room);
                 }
             }
@@ -836,12 +883,12 @@ export class CinemaRoomManager {
             room.revision += 1;
         } else if (action === "seek") {
             const targetSec = Math.max(0, Number(payload.timeSec) || 0);
-            const hls = room.pipeline.getSessionInfo();
-            const avail = room.pipeline.getAvailableRangeSec();
+            const hls = room.pipeline!.getSessionInfo();
+            const avail = room.pipeline!.getAvailableRangeSec();
             // Direct Play seeks natively; HLS only skips FFmpeg restart when target segment ALREADY exists on disk (and wasn't pruned/idled)
             const isWithinGenerated =
                 hls &&
-                !room.pipeline.isSuspendedIdlePaused() &&
+                !room.pipeline!.isSuspendedIdlePaused() &&
                 targetSec >= avail.minSec + 0.5 &&
                 (targetSec <= avail.maxSec - 1.5 || avail.ended);
             const needsPipelineSeek = hls?.mode !== "direct-play" && !isWithinGenerated;
@@ -850,7 +897,7 @@ export class CinemaRoomManager {
                 room.baseTimeSec = targetSec;
                 room.updatedAtMs = Date.now();
                 this.broadcast(room, "seeking", { targetSec });
-                const seekRes = await room.pipeline.seek(targetSec);
+                const seekRes = await room.pipeline!.seek(targetSec);
                 if (!seekRes) {
                     // Superseded by a newer seek request; keep latest state untouched
                     return this.getSnapshot(room);
@@ -902,7 +949,7 @@ export class CinemaRoomManager {
                 res.write(": ping\n\n");
                 this.sendEvent(res, "hb", {
                     rev: room.revision,
-                    epoch: room.pipeline.getSessionInfo()?.epoch || 0
+                    epoch: room.pipeline!.getSessionInfo()?.epoch || 0
                 });
             } catch {
                 clearInterval(keepAlive);

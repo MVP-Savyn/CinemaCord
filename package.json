@@ -15,5 +15,8 @@
     "@types/node": "^22.15.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "mux.js": "^6.3.0"
   }
 }

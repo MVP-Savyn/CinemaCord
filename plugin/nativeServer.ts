@@ -107,7 +107,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         if (room.streamMode === "torrent-direct" && !room.isMirror && isRemoteTunnelRequest(req)) {
             return sendJson(res, 403, { error: "Sala en modo Torrent Directo: conéctate desde Discord PC con el plugin CinemaCord." });
         }
-        const resolved = room.pipeline.resolveHlsFile(Number(epochStr), relPath);
+        const resolved = room.pipeline!.resolveHlsFile(Number(epochStr), relPath);
         if (!resolved) {
             res.writeHead(404);
             res.end();
@@ -153,8 +153,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (mediaMatch && (req.method === "GET" || req.method === "HEAD")) {
         const [, token, epochStr] = mediaMatch;
         const room = roomManager.getRoom(token);
-        const hls = room?.pipeline.getSessionInfo();
-        const sourceUrl = room?.pipeline.getSourceUrl();
+        const hls = room?.pipeline!.getSessionInfo();
+        const sourceUrl = room?.pipeline!.getSourceUrl();
         if (!room || !hls || hls.epoch !== Number(epochStr) || !sourceUrl) {
             res.writeHead(404);
             res.end();
@@ -239,6 +239,64 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
     }
 
+    // 2c. Proxy directo para espejos Torrent Direct (sin FFmpeg)
+    // Sirve el stream MPEG-TS de Stremio Service directamente al reproductor web.
+    // El reproductor usará mux.js para transmuxear MPEG-TS → fMP4 en el navegador.
+    const proxyMatch = pathname.match(/^\/proxy\/([A-Za-z0-9_-]+)\/?$/);
+    if (proxyMatch && (req.method === "GET" || req.method === "HEAD")) {
+        const token = proxyMatch[1];
+        const room = roomManager.getRoom(token);
+        if (!room || !room.proxyUrl) {
+            res.writeHead(404);
+            res.end();
+            return;
+        }
+        if (room.streamMode !== "torrent-direct" || !room.isMirror) {
+            res.writeHead(403);
+            res.end();
+            return;
+        }
+
+        const abort = new AbortController();
+        const onClose = () => abort.abort();
+        req.on("close", onClose);
+        try {
+            const fwdHeaders: Record<string, string> = {};
+            if (typeof req.headers.range === "string") fwdHeaders.Range = req.headers.range;
+            const up = await fetch(room.proxyUrl, {
+                method: req.method,
+                headers: fwdHeaders,
+                signal: abort.signal
+            });
+            const outHeaders: Record<string, string> = {
+                "Content-Type": up.headers.get("content-type") || "video/mp2t",
+                "Accept-Ranges": up.headers.get("accept-ranges") || "bytes",
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*"
+            };
+            const len = up.headers.get("content-length");
+            const cr = up.headers.get("content-range");
+            if (len) outHeaders["Content-Length"] = len;
+            if (cr) outHeaders["Content-Range"] = cr;
+            res.writeHead(up.status, outHeaders);
+            if (req.method === "HEAD" || !up.body) {
+                res.end();
+                return;
+            }
+            const nodeStream = Readable.fromWeb(up.body as any);
+            nodeStream.on("error", () => { try { res.end(); } catch {} });
+            nodeStream.pipe(res);
+        } catch {
+            if (!res.headersSent) {
+                res.writeHead(502);
+                res.end();
+            }
+        } finally {
+            req.off("close", onClose);
+        }
+        return;
+    }
+
     // 3. Embedded & External WebVTT subtitles: /subs/:token/emb/:idx.vtt or /subs/:token/ext/:id.vtt
     const embSubMatch = pathname.match(/^\/subs\/([A-Za-z0-9_-]+)\/emb\/(\d+)\.vtt$/);
     if (embSubMatch && req.method === "GET") {
@@ -246,7 +304,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const room = roomManager.getRoom(token);
         if (!room) return sendJson(res, 404, { error: "Sala no encontrada" });
         try {
-            const vtt = await room.pipeline.extractEmbeddedSubtitleVtt(Number(idxStr));
+            const vtt = await room.pipeline!.extractEmbeddedSubtitleVtt(Number(idxStr));
             res.writeHead(200, {
                 "Content-Type": "text/vtt; charset=utf-8",
                 "Cache-Control": "public, max-age=3600",

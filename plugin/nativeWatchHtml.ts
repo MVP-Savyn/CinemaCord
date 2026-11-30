@@ -3725,6 +3725,150 @@ export function renderCinemaPlayerHtml(params: {
     } catch {}
   }
 
+  // --- mux.js transmux para espejos Torrent Direct (sin FFmpeg nativo) ---
+  let muxTransmuxer = null;
+  let muxSourceBuffer = null;
+  let muxTimestampOffset = 0;
+  let muxPendingAppend = null;
+  let muxSeekOffset = 0;
+  let muxLastInitSegment = null;
+  let muxFetchController = null;
+  let muxPaused = false;
+
+  function cleanupMux() {
+    if (muxTransmuxer) {
+      try { muxTransmuxer.destroy(); } catch {}
+      muxTransmuxer = null;
+    }
+    if (muxSourceBuffer) {
+      try { muxSourceBuffer.abort(); } catch {}
+      muxSourceBuffer = null;
+    }
+    muxTimestampOffset = 0;
+    muxPendingAppend = null;
+    muxSeekOffset = 0;
+    muxLastInitSegment = null;
+    muxPaused = false;
+  }
+
+  async function loadProxyStream(proxyUrl, snap) {
+    cleanupMux();
+
+    // Crear MediaSource y SourceBuffer para fMP4
+    const mediaSource = new MediaSource();
+    video.src = URL.createObjectURL(mediaSource);
+
+    mediaSource.addEventListener("sourceopen", async () => {
+      try {
+        muxSourceBuffer = mediaSource.addSourceBuffer("video/mp4; codecs=\"avc1.42E01E,mp4a.40.2\"");
+      } catch (e) {
+        // Fallback para HEVC si el navegador lo soporta
+        try {
+          muxSourceBuffer = mediaSource.addSourceBuffer("video/mp4; codecs=\"hev1.1.6.L93.B0,mp4a.40.2\"");
+        } catch {
+          waitingText.textContent = "Códec no soportado en este navegador para torrent directo.";
+          showSessionEndedScreen("Códec no soportado");
+          return;
+        }
+      }
+
+      muxSourceBuffer.mode = "segments";
+
+      muxSourceBuffer.addEventListener("updateend", () => {
+        if (muxPendingAppend) {
+          const append = muxPendingAppend;
+          muxPendingAppend = null;
+          if (!muxSourceBuffer.updating) {
+            try { muxSourceBuffer.appendBuffer(append); } catch {}
+          }
+        } else if (muxTransmuxer && !muxSourceBuffer.updating) {
+          muxTransmuxer.flush();
+        }
+      });
+
+      muxSourceBuffer.addEventListener("error", (e) => {
+        console.warn("[CinemaCord] SourceBuffer error:", e);
+      });
+
+      // Iniciar fetch del stream MPEG-TS y pasarlo a mux.js
+      muxFetchController = new AbortController();
+      try {
+        const resp = await fetch(proxyUrl, {
+          signal: muxFetchController.signal
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error("Proxy HTTP " + resp.status);
+        }
+
+        // Inicializar mux.js transmuxer
+        const Mux = window.muxjs || (await import("mux.js")).default;
+        muxTransmuxer = new Mux.mp4.Transmuxer({
+          keepOriginalTimestamps: true,
+          fixAudioTimestampOffset: true
+        });
+
+        muxTransmuxer.on("data", (segment) => {
+          if (!muxSourceBuffer || muxSourceBuffer.updating) {
+            if (segment.type === "init") {
+              muxLastInitSegment = segment;
+            } else {
+              muxPendingAppend = segment;
+            }
+            return;
+          }
+          try {
+            if (segment.type === "init") {
+              muxLastInitSegment = segment;
+              muxSourceBuffer.appendBuffer(segment.data);
+              waitingCard.style.display = "none";
+            } else {
+              muxSourceBuffer.appendBuffer(segment.data);
+            }
+          } catch (e) {
+            console.warn("[CinemaCord] appendBuffer error:", e);
+          }
+        });
+
+        muxTransmuxer.on("done", () => {
+          if (!muxSourceBuffer || muxSourceBuffer.updating) {
+            muxTransmuxer.flush();
+          }
+        });
+
+        // Leer stream y pasarlo a mux.js
+        const reader = resp.body.getReader();
+        let buffer = new Uint8Array(0);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (muxFetchController.signal.aborted) break;
+          // Acumular datos y enviarlos a mux.js en chunks razonables
+          const newBuffer = new Uint8Array(buffer.length + value.length);
+          newBuffer.set(buffer);
+          newBuffer.set(value, buffer.length);
+          buffer = newBuffer;
+          // Procesar en chunks de ~256KB para no bloquear
+          while (buffer.length >= 256 * 1024) {
+            const chunk = buffer.slice(0, 256 * 1024);
+            buffer = buffer.slice(256 * 1024);
+            muxTransmuxer.push(chunk.buffer);
+          }
+        }
+        if (buffer.length > 0) {
+          muxTransmuxer.push(buffer.buffer);
+        }
+        muxTransmuxer.flush();
+      } catch (e) {
+        if (e.name === "AbortError") return;
+        console.error("[CinemaCord] Proxy stream error:", e);
+        waitingText.textContent = "Error de conexión al torrent: " + e.message;
+      }
+    });
+
+    mediaSource.addEventListener("sourceended", cleanupMux);
+    video.addEventListener("error", () => cleanupMux());
+  }
+
   video.addEventListener("error", () => {
     const hlsInfo = state.snapshot && state.snapshot.hls;
     if (hlsInfo && hlsInfo.mode !== "transcode-1080p") {
@@ -3733,6 +3877,35 @@ export function renderCinemaPlayerHtml(params: {
   });
 
   function loadHlsForSnapshot(snap) {
+    // --- MODO TORRENT-DIRECT MIRROR: proxy MPEG-TS + mux.js transmux ---
+    if (snap.proxyUrl && !snap.hls) {
+      movieTitle.textContent = (snap.media && snap.media.title ? snap.media.title : "CinemaCord")
+        + (snap.media && snap.media.subtitle ? (" - " + snap.media.subtitle) : "");
+      updateHostLockUI();
+      updateProgressUI();
+      void ensureOpenSubtitlesLoaded();
+
+      state.epochLoaded = 0;
+      state.epochLoadedAtMs = Date.now();
+      state.lastHlsReloadAtMs = Date.now();
+      state.pendingHlsJump = null;
+      waitingCard.style.display = "flex";
+      if (!waitingText.textContent || !waitingText.textContent.startsWith("Saltando")) {
+        waitingText.textContent = "Conectando torrent directo...";
+      }
+
+      if (state.hls) {
+        try { state.hls.destroy(); } catch {}
+        state.hls = null;
+      }
+      state.directPlayUrl = null;
+
+      // Usar mux.js para transmuxear MPEG-TS → fMP4 en el navegador
+      loadProxyStream(snap.proxyUrl, snap);
+      return;
+    }
+
+    // --- MODO NORMAL HLS ---
     if (!snap || !snap.hls || !snap.hls.ready) {
       waitingCard.style.display = "flex";
       waitingText.textContent = (snap && snap.hls && snap.hls.error) || "Preparando flujo de vídeo...";
