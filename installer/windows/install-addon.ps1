@@ -110,10 +110,10 @@ function Detect-ExistingPatcher([object[]]$DiscordInstalls) {
         (Join-Path $env:APPDATA "Equicord\desktop.asar"),
         (Join-Path $env:APPDATA "Equicord\dist\desktop\patcher.js"),
         (Join-Path $env:APPDATA "Equicord\dist\patcher.js"),
-        (Join-Path $env:APPDATA "Vencord\vencord.asar"),
-        (Join-Path $env:APPDATA "Vencord\desktop.asar"),
         (Join-Path $env:APPDATA "Vencord\dist\patcher.js"),
-        (Join-Path $env:APPDATA "Vencord\dist\desktop\patcher.js")
+        (Join-Path $env:APPDATA "Vencord\dist\desktop\patcher.js"),
+        (Join-Path $env:APPDATA "Vencord\vencord.asar"),
+        (Join-Path $env:APPDATA "Vencord\desktop.asar")
     )
     foreach ($c in $candidates) {
         if (Test-UsablePatcher $c) { return $c }
@@ -121,10 +121,42 @@ function Detect-ExistingPatcher([object[]]$DiscordInstalls) {
     return $null
 }
 
-function Install-ClientAsar([ValidateSet("Vencord", "Equicord")][string]$ClientName) {
-    $asarName = if ($ClientName -eq "Equicord") { "equicord.asar" } else { "vencord.asar" }
-    $srcAsar = Join-Path $ClientsDir $asarName
+function Install-Client([ValidateSet("Vencord", "Equicord")][string]$ClientName) {
     $clientBase = Join-Path $env:APPDATA $ClientName
+    if ($ClientName -eq "Vencord") {
+        $srcDist = Join-Path $ClientsDir "vencord-dist"
+        $destDist = Join-Path $clientBase "dist"
+        $patcherPath = Join-Path $destDist "patcher.js"
+        New-Item -ItemType Directory -Force -Path $destDist | Out-Null
+
+        # Clean up stale 2024-07-18 vencord.asar left by older builds so it cannot shadow dist\patcher.js
+        Remove-Item -Force (Join-Path $clientBase "vencord.asar") -ErrorAction SilentlyContinue
+
+        if (Test-Path (Join-Path $srcDist "patcher.js")) {
+            Copy-Item -Path (Join-Path $srcDist "*") -Destination $destDist -Recurse -Force
+            Write-Host "[CinemaCord] Vencord instalado en $destDist desde paquete offline."
+        } elseif (-not (Test-UsablePatcher $patcherPath)) {
+            Write-Host "[CinemaCord] Descargando Vencord actual desde GitHub..."
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add("User-Agent", "CinemaCord-Installer/1.0")
+            foreach ($f in @("patcher.js", "preload.js", "renderer.js", "renderer.css")) {
+                $wc.DownloadFile("https://github.com/Vendicated/Vencord/releases/latest/download/$f", (Join-Path $destDist $f))
+            }
+            Write-Utf8NoBom (Join-Path $destDist "package.json") "{}"
+            Write-Host "[CinemaCord] Vencord descargado en $destDist."
+        } else {
+            Write-Host "[CinemaCord] Usando Vencord existente en $patcherPath."
+        }
+
+        if (-not (Test-Path $patcherPath)) {
+            throw "No se pudo preparar $patcherPath para Vencord."
+        }
+        return $patcherPath
+    }
+
+    $asarName = "equicord.asar"
+    $srcAsar = Join-Path $ClientsDir $asarName
     $destAsar = Join-Path $clientBase $asarName
     New-Item -ItemType Directory -Force -Path $clientBase | Out-Null
 
@@ -132,11 +164,7 @@ function Install-ClientAsar([ValidateSet("Vencord", "Equicord")][string]$ClientN
         Copy-Item -Path $srcAsar -Destination $destAsar -Force
         Write-Host "[CinemaCord] $ClientName instalado en $destAsar desde paquete offline."
     } elseif (-not (Test-Path $destAsar)) {
-        $url = if ($ClientName -eq "Equicord") {
-            "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
-        } else {
-            "https://github.com/Vendicated/Vencord/releases/latest/download/desktop.asar"
-        }
+        $url = "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
         Write-Host "[CinemaCord] Descargando $ClientName oficial desde GitHub..."
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $wc = New-Object System.Net.WebClient
@@ -257,10 +285,10 @@ if ($resolvedMode -eq "auto") {
 $patcher = $null
 switch ($resolvedMode) {
     "vencord" {
-        $patcher = Install-ClientAsar "Vencord"
+        $patcher = Install-Client "Vencord"
     }
     "equicord" {
-        $patcher = Install-ClientAsar "Equicord"
+        $patcher = Install-Client "Equicord"
     }
     "existing" {
         $patcher = Detect-ExistingPatcher $discordInstalls

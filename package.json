@@ -1,6 +1,6 @@
 {
   "name": "cinemacord",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "Modo Cine integrado en llamadas de voz de Discord impulsado por Stremio, HLS/fMP4 compartido y P2P WebRTC",
   "type": "module",

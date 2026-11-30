@@ -6,7 +6,7 @@
 
 #define MyAppName "CinemaCord"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.4"
+  #define MyAppVersion "0.1.5"
 #endif
 #define MyAppPublisher "SavinCord"
 #define MyAppURL "https://github.com/MVP-Savyn/CinemaCord"
@@ -60,7 +60,7 @@ Name: "discordpatch\existing"; Description: "Solo añadir el plugin CinemaCord (
 
 [Files]
 Source: "..\release-out\addon-dist\*"; DestDir: "{app}\addon-dist"; Flags: ignoreversion recursesubdirs
-Source: "..\release-out\clients-dist\vencord.asar"; DestDir: "{app}\clients"; Components: discordpatch\vencord; Flags: ignoreversion
+Source: "..\release-out\clients-dist\vencord-dist\*"; DestDir: "{app}\clients\vencord-dist"; Components: discordpatch\vencord; Flags: ignoreversion recursesubdirs
 Source: "..\release-out\clients-dist\equicord.asar"; DestDir: "{app}\clients"; Components: discordpatch\equicord; Flags: ignoreversion
 Source: "assets\cinemacord.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "windows\install-addon.ps1"; DestDir: "{app}"; Flags: ignoreversion

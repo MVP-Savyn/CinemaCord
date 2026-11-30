@@ -50,12 +50,7 @@ cleanup_stub_launcher() {
         rm -rf "$stub_app/Contents/Resources/app"
         log_msg "Cleaned stale Resources/app from stub launcher $stub_app"
     fi
-    /usr/bin/xattr -cr "$stub_app" >/dev/null 2>&1 || true
-    if ! /usr/bin/codesign --verify --deep --strict "$stub_app" >/dev/null 2>&1; then
-        log_msg "Repairing code signature on stub launcher $stub_app"
-        /usr/bin/codesign --force --deep --preserve-metadata=entitlements --sign - "$stub_app" >/dev/null 2>&1 || \
-            /usr/bin/codesign --force --deep --sign - "$stub_app" >/dev/null 2>&1 || true
-    fi
+    /usr/bin/xattr -dr com.apple.quarantine "$stub_app" >/dev/null 2>&1 || true
 }
 
 add_electron_app() {
@@ -108,15 +103,16 @@ is_usable_patcher() {
 }
 
 detect_patcher() {
-    local app_index="$1"
-    if [ -f "$app_index" ]; then
-        local existing
-        existing="$(grep -oE 'require\("[^"]+"\)' "$app_index" 2>/dev/null | head -n1 | sed -E 's/^require\("([^"]+)"\)$/\1/' || true)"
-        if is_usable_patcher "$existing"; then
-            echo "$existing"
-            return 0
+    for shim in "$@"; do
+        if [ -f "$shim" ]; then
+            local existing
+            existing="$(grep -aoE 'require\("[^"]+"\)' "$shim" 2>/dev/null | head -n1 | sed -E 's/^require\("([^"]+)"\)$/\1/' || true)"
+            if is_usable_patcher "$existing"; then
+                echo "$existing"
+                return 0
+            fi
         fi
-    fi
+    done
     if [ -f "$TARGET_JSON" ] && command -v python3 >/dev/null 2>&1; then
         local saved
         saved="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8-sig")); print(d.get("targetPatcher",""))' "$TARGET_JSON" 2>/dev/null || true)"
@@ -131,10 +127,10 @@ detect_patcher() {
         "$USER_HOME/Library/Application Support/Equicord/desktop.asar" \
         "$USER_HOME/Library/Application Support/Equicord/dist/desktop/patcher.js" \
         "$USER_HOME/Library/Application Support/Equicord/dist/patcher.js" \
-        "$USER_HOME/Library/Application Support/Vencord/vencord.asar" \
-        "$USER_HOME/Library/Application Support/Vencord/desktop.asar" \
         "$USER_HOME/Library/Application Support/Vencord/dist/patcher.js" \
-        "$USER_HOME/Library/Application Support/Vencord/dist/desktop/patcher.js"; do
+        "$USER_HOME/Library/Application Support/Vencord/dist/desktop/patcher.js" \
+        "$USER_HOME/Library/Application Support/Vencord/vencord.asar" \
+        "$USER_HOME/Library/Application Support/Vencord/desktop.asar"; do
         if is_usable_patcher "$p"; then
             echo "$p"
             return 0
@@ -143,22 +139,44 @@ detect_patcher() {
     return 1
 }
 
-install_client_asar() {
+install_client() {
     local client_name="$1" # Vencord or Equicord
-    local asar_name="vencord.asar"
-    [ "$client_name" = "Equicord" ] && asar_name="equicord.asar"
-
-    local src_asar="$CLIENTS_DIR/$asar_name"
     local client_base="$USER_HOME/Library/Application Support/$client_name"
+
+    if [ "$client_name" = "Vencord" ]; then
+        local src_dist="$CLIENTS_DIR/vencord-dist"
+        local dest_dist="$client_base/dist"
+        local patcher_js="$dest_dist/patcher.js"
+        mkdir -p "$dest_dist"
+        # Remove stale 2024-07-18 vencord.asar from older CinemaCord builds
+        rm -f "$client_base/vencord.asar"
+
+        if [ -f "$src_dist/patcher.js" ]; then
+            cp -Rf "$src_dist/"* "$dest_dist/"
+        elif ! is_usable_patcher "$patcher_js"; then
+            local base_url="https://github.com/Vendicated/Vencord/releases/latest/download"
+            for f in patcher.js preload.js renderer.js renderer.css; do
+                curl -fsSL -o "$dest_dist/$f" "$base_url/$f" || return 1
+            done
+            printf '{}' > "$dest_dist/package.json"
+        fi
+        [ -f "$patcher_js" ] || return 1
+        chown -R "$CONSOLE_USER:staff" "$client_base"
+        chmod 644 "$dest_dist/"* 2>/dev/null || true
+        log_msg "Installed $client_name at $patcher_js"
+        echo "$patcher_js"
+        return 0
+    fi
+
+    local asar_name="equicord.asar"
+    local src_asar="$CLIENTS_DIR/$asar_name"
     local dest_asar="$client_base/$asar_name"
 
     mkdir -p "$client_base"
     if [ -f "$src_asar" ]; then
         cp -f "$src_asar" "$dest_asar"
     elif [ ! -f "$dest_asar" ]; then
-        local url="https://github.com/Vendicated/Vencord/releases/latest/download/desktop.asar"
-        [ "$client_name" = "Equicord" ] && url="https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
-        curl -fsSL -o "$dest_asar" "$url" || return 1
+        curl -fsSL -o "$dest_asar" "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar" || return 1
     fi
     chown -R "$CONSOLE_USER:staff" "$client_base"
     chmod 644 "$dest_asar"
@@ -171,25 +189,25 @@ PATCHER_PATH=""
 RESOLVED_MODE="$CHOSEN_MODE"
 
 if [ "$CHOSEN_MODE" = "vencord" ]; then
-    PATCHER_PATH="$(install_client_asar Vencord || true)"
+    PATCHER_PATH="$(install_client Vencord || true)"
 elif [ "$CHOSEN_MODE" = "equicord" ]; then
-    PATCHER_PATH="$(install_client_asar Equicord || true)"
+    PATCHER_PATH="$(install_client Equicord || true)"
 else
     for app in "${DISCORD_APPS[@]:-}"; do
         [ -n "$app" ] || continue
-        if PATCHER_PATH="$(detect_patcher "$app/Contents/Resources/app/index.js")"; then
+        if PATCHER_PATH="$(detect_patcher "$app/Contents/Resources/app.asar" "$app/Contents/Resources/app/index.js")"; then
             RESOLVED_MODE="existing"
             break
         fi
     done
     if [ -z "$PATCHER_PATH" ]; then
-        if PATCHER_PATH="$(detect_patcher "")"; then
+        if PATCHER_PATH="$(detect_patcher)"; then
             RESOLVED_MODE="existing"
         fi
     fi
-    # Auto-install official Vencord (.asar) when Discord has no usable mod
+    # Auto-install current official Vencord dist/ when Discord has no usable mod
     if [ -z "$PATCHER_PATH" ]; then
-        PATCHER_PATH="$(install_client_asar Vencord || true)"
+        PATCHER_PATH="$(install_client Vencord || true)"
         RESOLVED_MODE="vencord"
     fi
 fi
@@ -209,7 +227,7 @@ fi
 
 write_app_asar() {
     local out_asar="$1"
-    /usr/bin/printf '\004\000\000\000d\000\000\000\140\000\000\000Y\000\000\000{\042files\042:{\042package.json\042:{\042size\042:43,\042offset\042:\0420\042},\042index.js\042:{\042size\042:350,\042offset\042:\04243\042}}}\000\000\000{\012\011\042name\042: \042discord\042,\012\011\042main\042: \042index.js\042\012}const fs=require(\042fs\042),os=require(\042os\042),path=require(\042path\042);const p=[path.join(os.homedir(),\042Library\042,\042Application Support\042,\042CinemaCord\042,\042chain-loader.js\042),\042/Library/Application Support/CinemaCord/chain-loader.js\042].find(f=>fs.existsSync(f));if(p)require(p);else{const a=path.join(path.dirname(__dirname),\042_app.asar\042);if(fs.existsSync(a))require(a);}' > "$out_asar"
+    /usr/bin/printf '\004\000\000\000d\000\000\000\140\000\000\000Y\000\000\000{\042files\042:{\042package.json\042:{\042size\042:43,\042offset\042:\0420\042},\042index.js\042:{\042size\042:374,\042offset\042:\04243\042}}}\000\000\000{\012\011\042name\042: \042discord\042,\012\011\042main\042: \042index.js\042\012}const fs=require(\042fs\042),os=require(\042os\042),path=require(\042path\042);const p=[path.join(os.homedir(),\042Library\042,\042Application Support\042,\042CinemaCord\042,\042addon-dist\042,\042chain-loader.js\042),\042/Library/Application Support/CinemaCord/addon-dist/chain-loader.js\042].find(f=>fs.existsSync(f));if(p)require(p);else{const a=path.join(path.dirname(__dirname),\042_app.asar\042);if(fs.existsSync(a))require(a);}' > "$out_asar"
 }
 
 add_relaunch_target() {
@@ -253,18 +271,14 @@ for app in "${DISCORD_APPS[@]:-}"; do
     rm -rf "$APP_DIR"
     write_app_asar "$RES_DIR/app.asar"
 
-    if [ -f "$app/Contents/Info.plist" ]; then
-        /usr/bin/plutil -remove ElectronAsarIntegrity "$app/Contents/Info.plist" >/dev/null 2>&1 || true
+    # Never call codesign or edit Info.plist on Discord.app: ad-hoc re-signing strips TeamIdentifier 53Q6R32WPB,
+    # causing discord_krisp.node (IsSignedBy) SIGSEGV crashes and macOS Keychain prompts.
+    /usr/bin/xattr -dr com.apple.quarantine "$app" >/dev/null 2>&1 || true
+    if /usr/bin/codesign -dv "$app" 2>&1 | grep -q "Signature=adhoc"; then
+        log_msg "WARNING: $app already has an ad-hoc signature (e.g. from v0.1.4); reinstall Discord cleanly if voice/Krisp crashes."
     fi
 
-    /usr/bin/xattr -cr "$app" >/dev/null 2>&1 || true
-    /usr/bin/codesign --force --deep --preserve-metadata=entitlements --sign - "$app" >/dev/null 2>&1 || \
-        /usr/bin/codesign --force --deep --sign - "$app" >/dev/null 2>&1 || true
-
-    case "$app" in
-        "$USER_HOME"/*) chown -R "$CONSOLE_USER:staff" "$app" 2>/dev/null || true ;;
-        *) chown -R "$CONSOLE_USER:staff" "$RES_DIR" "$app/Contents/_CodeSignature" 2>/dev/null || true ;;
-    esac
+    chown -R "$CONSOLE_USER:staff" "$RES_DIR" 2>/dev/null || true
     log_msg "Patched $app"
 done
 

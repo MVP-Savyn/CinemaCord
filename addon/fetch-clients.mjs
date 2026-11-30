@@ -7,18 +7,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const clientsOutRoot = path.join(rootDir, "release-out", "clients-dist");
 
-const CLIENTS = [
-    {
-        file: "vencord.asar",
-        label: "Vencord",
-        url: "https://github.com/Vendicated/Vencord/releases/latest/download/desktop.asar"
-    },
-    {
-        file: "equicord.asar",
-        label: "Equicord",
-        url: "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
-    }
-];
+const VENCORD_BASE_URL = "https://github.com/Vendicated/Vencord/releases/latest/download";
+const VENCORD_FILES = ["patcher.js", "preload.js", "renderer.js", "renderer.css"];
+const EQUICORD_ASAR_URL = "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar";
 
 function downloadBuffer(url, redirectsLeft = 8) {
     return new Promise((resolve, reject) => {
@@ -58,31 +49,76 @@ function validateAsar(buf, label) {
     }
 }
 
+function validateVencordDir(dir) {
+    for (const file of VENCORD_FILES) {
+        const full = path.join(dir, file);
+        if (!fs.existsSync(full) || fs.statSync(full).size < 1024) {
+            return false;
+        }
+    }
+    const patcher = fs.readFileSync(path.join(dir, "patcher.js"), "utf8");
+    if (patcher.includes("migrateLegacyToAsar")) {
+        return false;
+    }
+    return fs.existsSync(path.join(dir, "package.json"));
+}
+
+async function fetchVencordDist(force) {
+    const vencordDir = path.join(clientsOutRoot, "vencord-dist");
+    if (!force && validateVencordDir(vencordDir)) {
+        console.log(`[CinemaCord] Vencord actual ya en caché: ${vencordDir}`);
+        return;
+    }
+
+    fs.rmSync(vencordDir, { recursive: true, force: true });
+    fs.mkdirSync(vencordDir, { recursive: true });
+    console.log("[CinemaCord] Descargando Vencord actual (patcher.js, preload.js, renderer.js, renderer.css)...");
+    const results = await Promise.all(
+        VENCORD_FILES.map(async file => ({
+            file,
+            buf: await downloadBuffer(`${VENCORD_BASE_URL}/${file}`)
+        }))
+    );
+
+    let total = 0;
+    for (const { file, buf } of results) {
+        if (buf.length < 1024) {
+            throw new Error(`Archivo inválido para Vencord: ${file} (${buf.length} bytes)`);
+        }
+        fs.writeFileSync(path.join(vencordDir, file), buf);
+        total += buf.length;
+    }
+    fs.writeFileSync(path.join(vencordDir, "package.json"), "{}", "utf8");
+    console.log(`[CinemaCord] Vencord guardado (${(total / 1024).toFixed(1)} KB): ${vencordDir}`);
+}
+
+async function fetchEquicordAsar(force) {
+    const destPath = path.join(clientsOutRoot, "equicord.asar");
+    if (!force && fs.existsSync(destPath)) {
+        try {
+            validateAsar(fs.readFileSync(destPath), "Equicord");
+            console.log(`[CinemaCord] Equicord ya en caché: ${destPath}`);
+            return;
+        } catch {}
+    }
+
+    console.log("[CinemaCord] Descargando Equicord oficial (desktop.asar)...");
+    const buf = await downloadBuffer(EQUICORD_ASAR_URL);
+    validateAsar(buf, "Equicord");
+    fs.writeFileSync(destPath, buf);
+    console.log(`[CinemaCord] Equicord guardado (${(buf.length / 1048576).toFixed(2)} MB): ${destPath}`);
+}
+
 async function main() {
     const force = process.argv.includes("--force");
     fs.mkdirSync(clientsOutRoot, { recursive: true });
 
-    // Remove legacy unpacked directories if present from previous builds
-    for (const oldDir of ["vencord-dist", "equicord-dist"]) {
-        fs.rmSync(path.join(clientsOutRoot, oldDir), { recursive: true, force: true });
-    }
+    // Remove stale frozen desktop.asar cache from older releases (Vendicated stopped updating it in 2024-07-18)
+    fs.rmSync(path.join(clientsOutRoot, "vencord.asar"), { force: true });
+    fs.rmSync(path.join(clientsOutRoot, "equicord-dist"), { recursive: true, force: true });
 
-    for (const client of CLIENTS) {
-        const destPath = path.join(clientsOutRoot, client.file);
-        if (fs.existsSync(destPath) && !force) {
-            try {
-                validateAsar(fs.readFileSync(destPath), client.label);
-                console.log(`[CinemaCord] ${client.label} ya en caché: ${destPath}`);
-                continue;
-            } catch {}
-        }
-
-        console.log(`[CinemaCord] Descargando ${client.label} oficial (desktop.asar)...`);
-        const buf = await downloadBuffer(client.url);
-        validateAsar(buf, client.label);
-        fs.writeFileSync(destPath, buf);
-        console.log(`[CinemaCord] ${client.label} guardado (${(buf.length / 1048576).toFixed(2)} MB): ${destPath}`);
-    }
+    await fetchVencordDist(force);
+    await fetchEquicordAsar(force);
 }
 
 main().catch(err => {
