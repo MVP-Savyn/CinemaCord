@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as path from "node:path";
 import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 
@@ -8,6 +9,7 @@ import { CinemaRoomManager, readJsonBody } from "./nativeRoomManager";
 import { fetchExternalSubtitleAsVtt, startStremioService } from "./nativeStremio";
 import { getTunnelState, startCloudflareTunnel, stopCloudflareTunnel } from "./nativeTunnel";
 import { renderCinemaPlayerHtml } from "./nativeWatchHtml";
+import { pushBridgeEvent } from "./native";
 import type { CinemaMediaInfo, CinemaRoomSnapshot, StreamShareMode, StremioStreamItem, TunnelState } from "./types";
 
 let server: http.Server | null = null;
@@ -419,6 +421,110 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         }
         const ok = roomManager.relaySignal(room, body.from, body.to, body.signal);
         return sendJson(res, 200, { ok });
+    }
+
+    // ============================================================================
+    // 8. Stremio Addon endpoints (for CinemaCord addon)
+    // ============================================================================
+
+    // 8.1 Addon manifest: /addon/manifest.json
+    if (pathname === "/addon/manifest.json" && (req.method === "GET" || req.method === "HEAD")) {
+        const baseUrl = url.origin;
+        const manifest = {
+            id: "cinemacord.share",
+            version: "1.0.0",
+            name: "CinemaCord Share",
+            description: "Share what you're watching in Stremio to a CinemaCord session in Discord",
+            logo: `${baseUrl}/addon/icon.png`,
+            resources: ["catalog", "stream"],
+            types: ["movie", "series"],
+            idPrefixes: ["tt", "kitsu", "mal"],
+            catalogs: [],
+            // Custom action to share current playback to CinemaCord
+            actions: [
+                {
+                    id: "cinemacord-share",
+                    name: "Compartir en CinemaCord",
+                    description: "Share this playback to a CinemaCord session in Discord",
+                    icon: "share",
+                    types: ["movie", "series"],
+                    contexts: ["playback"],
+                }
+            ],
+            behaviorHints: {
+                adult: false,
+                configurable: false,
+            },
+        };
+        res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*"
+        });
+        res.end(req.method === "HEAD" ? undefined : JSON.stringify(manifest, null, 2));
+        return;
+    }
+
+    // 8.2 Addon action: /addon/action/cinemacord-share
+    if (pathname === "/addon/action/cinemacord-share" && req.method === "POST") {
+        try {
+            const body = await readJsonBody<{
+                type: "movie" | "series";
+                id: string;
+                title?: string;
+                poster?: string;
+                imdb_id?: string;
+                season?: number;
+                episode?: number;
+            }>(req);
+
+            if (!body || !body.type || !body.id) {
+                return sendJson(res, 400, { error: "Payload inválido: se requiere type e id" });
+            }
+
+            // Forward to the plugin via bridge event to create cinema session
+            // We'll emit a bridge event that the plugin will handle
+            pushBridgeEvent({
+                kind: "addon-share",
+                data: {
+                    type: body.type,
+                    id: body.id,
+                    title: body.title,
+                    poster: body.poster,
+                    imdbId: body.imdb_id,
+                    season: body.season,
+                    episode: body.episode,
+                }
+            });
+
+            return sendJson(res, 200, { ok: true, message: "Solicitud de compartir enviada a CinemaCord" });
+        } catch (err) {
+            return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        }
+    }
+
+    // 8.3 Addon icon: /addon/icon.png
+    if (pathname === "/addon/icon.png" && (req.method === "GET" || req.method === "HEAD")) {
+        try {
+            const iconPath = path.join(__dirname, "..", "installer", "assets", "cinemacord.png");
+            if (fs.existsSync(iconPath)) {
+                const buf = await fs.promises.readFile(iconPath);
+                res.writeHead(200, {
+                    "Content-Type": "image/png",
+                    "Content-Length": String(buf.length),
+                    "Cache-Control": "public, max-age=86400",
+                    "Access-Control-Allow-Origin": "*"
+                });
+                res.end(req.method === "HEAD" ? undefined : buf);
+            } else {
+                res.writeHead(404);
+                res.end();
+            }
+        } catch {
+            res.writeHead(404);
+            res.end();
+        }
+        return;
     }
 
     sendJson(res, 404, { error: "Ruta no encontrada" });

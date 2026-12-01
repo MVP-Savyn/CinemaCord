@@ -154,6 +154,21 @@ try {
 
 fs.copyFileSync(path.join(__dirname, "chain-loader.js"), path.join(outDir, "chain-loader.js"));
 fs.copyFileSync(path.join(__dirname, "addon-preload.js"), path.join(outDir, "addon-preload.js"));
+// Copy addon-web files for the addon installation page
+const addonWebSrc = path.join(rootDir, "addon-web");
+const addonWebDest = path.join(rootDir, "release-out", "addon-web");
+fs.mkdirSync(addonWebDest, { recursive: true });
+for (const f of fs.readdirSync(addonWebSrc)) {
+    fs.copyFileSync(path.join(addonWebSrc, f), path.join(addonWebDest, f));
+}
+
+// Copy addon-web to addon-dist for the HTTP server
+const addonDistWebDest = path.join(outDir, "addon-web");
+fs.mkdirSync(addonDistWebDest, { recursive: true });
+for (const f of fs.readdirSync(addonWebSrc)) {
+    fs.copyFileSync(path.join(addonWebSrc, f), path.join(addonDistWebDest, f));
+}
+
 for (const iconName of ["cinemacord.png", "cinemacord.ico", "cinemacord.svg"]) {
     const iconSrc = path.join(rootDir, "installer", "assets", iconName);
     if (fs.existsSync(iconSrc)) fs.copyFileSync(iconSrc, path.join(outDir, iconName));

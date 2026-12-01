@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CinemaCord - Instalar Addon en Stremio</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: linear-gradient(135deg, #0a0814 0%, #1a1428 100%);
+            color: #f5f3ff;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+        }
+        .container {
+            width: 100%;
+            max-width: 560px;
+            background: rgba(20, 16, 36, 0.92);
+            border: 1px solid rgba(167, 139, 250, 0.3);
+            border-radius: 20px;
+            padding: 40px 32px;
+            box-shadow: 0 25px 80px rgba(0, 0, 0, 0.6);
+        }
+        .logo {
+            width: 80px;
+            height: 80px;
+            margin: 0 auto 24px;
+            border-radius: 16px;
+            box-shadow: 0 8px 32px rgba(110, 76, 240, 0.4);
+        }
+        h1 {
+            font-size: 28px;
+            font-weight: 700;
+            text-align: center;
+            margin: 0 0 8px;
+            background: linear-gradient(135deg, #fff 0%, #c4b5fd 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+        .subtitle {
+            text-align: center;
+            color: rgba(236, 232, 255, 0.7);
+            font-size: 16px;
+            margin: 0 0 32px;
+            line-height: 1.5;
+        }
+        .features {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 16px;
+            margin-bottom: 32px;
+        }
+        .feature {
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 12px;
+            padding: 16px;
+            display: flex;
+            align-items: flex-start;
+            gap: 12px;
+        }
+        .feature-icon {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: linear-gradient(135deg, #6e4cf0, #8b6eff);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            color: white;
+            font-size: 14px;
+        }
+        .feature-text {
+            font-size: 14px;
+            line-height: 1.4;
+        }
+        .feature-text strong {
+            display: block;
+            margin-bottom: 4px;
+            color: #f5f3ff;
+        }
+        .btn-install {
+            width: 100%;
+            padding: 16px 24px;
+            font-size: 16px;
+            font-weight: 700;
+            border: none;
+            border-radius: 12px;
+            cursor: pointer;
+            background: linear-gradient(135deg, #6e4cf0, #8b6eff);
+            color: white;
+            transition: transform 0.15s, box-shadow 0.15s;
+            margin-bottom: 16px;
+        }
+        .btn-install:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 12px 40px rgba(110, 76, 240, 0.4);
+        }
+        .btn-install:active {
+            transform: translateY(0);
+        }
+        .btn-install:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+        }
+        .status {
+            padding: 12px 16px;
+            border-radius: 10px;
+            font-size: 14px;
+            text-align: center;
+            margin-top: 16px;
+            display: none;
+        }
+        .status.success {
+            display: block;
+            background: rgba(52, 211, 153, 0.15);
+            border: 1px solid rgba(52, 211, 153, 0.3);
+            color: #34d399;
+        }
+        .status.error {
+            display: block;
+            background: rgba(239, 68, 68, 0.15);
+            border: 1px solid rgba(239, 68, 68, 0.3);
+            color: #ef4444;
+        }
+        .status.loading {
+            display: block;
+            background: rgba(110, 76, 240, 0.15);
+            border: 1px solid rgba(110, 76, 240, 0.3);
+            color: #a78bfa;
+        }
+        .manual-install {
+            margin-top: 24px;
+            padding: 20px;
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            border-radius: 12px;
+        }
+        .manual-install h3 {
+            font-size: 15px;
+            font-weight: 600;
+            margin: 0 0 12px;
+            color: #c4b5fd;
+        }
+        .manual-install p {
+            font-size: 13px;
+            color: rgba(236, 232, 255, 0.7);
+            margin: 0 0 12px;
+            line-height: 1.5;
+        }
+        .code-box {
+            background: rgba(0, 0, 0, 0.4);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 8px;
+            padding: 12px;
+            font-family: "SF Mono", "Fira Code", monospace;
+            font-size: 12px;
+            color: #a78bfa;
+            word-break: break-all;
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+        .code-box:hover {
+            background: rgba(0, 0, 0, 0.6);
+        }
+        .footer {
+            text-align: center;
+            margin-top: 24px;
+            font-size: 12px;
+            color: rgba(236, 232, 255, 0.5);
+        }
+        @media (max-width: 480px) {
+            .features { grid-template-columns: 1fr; }
+            .container { padding: 24px 20px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <img src="https://raw.githubusercontent.com/MVP-Savyn/CinemaCord/main/installer/assets/cinemacord.png" alt="CinemaCord" class="logo" onerror="this.src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 width=%2280%22 height=%2280%22><rect x=%222%22 y=%224%22 width=%2220%22 height=%2216%22 rx=%223%22 fill=%22%236e4cf0%22/><polygon points=%2210 9 16 12 10 15 10 9%22 fill=%22white%22/></svg>'">
+        
+        <h1>CinemaCord Addon</h1>
+        <p class="subtitle">Instala el addon en Stremio y comparte lo que ves directamente a Discord con un clic.</p>
+
+        <div class="features">
+            <div class="feature">
+                <div class="feature-icon">🔘</div>
+                <div class="feature-text">
+                    <strong>Botón nativo en Stremio</strong>
+                    Aparece en los controles de reproducción: "Compartir en CinemaCord"
+                </div>
+            </div>
+            <div class="feature">
+                <div class="feature-icon">🎬</div>
+                <div class="feature-text">
+                    <strong>Calidad nativa 4K/HDR</strong>
+                    Usa tus addons y Debrid configurados en Stremio
+                </div>
+            </div>
+            <div class="feature">
+                <div class="feature-icon">⚡</div>
+                <div class="feature-text">
+                    <strong>Zero fricción</strong>
+                    Busca normal en Stremio → Play → Clic en botón → Sala creada
+                </div>
+            </div>
+            <div class="feature">
+                <div class="feature-icon">📱</div>
+                <div class="feature-text">
+                    <strong>Funciona en todo Stremio</strong>
+                    Web, Desktop, Android, iOS, Android TV
+                </div>
+            </div>
+        </div>
+
+        <button class="btn-install" id="btnInstall" onclick="installAddon()">
+            <span id="btnText">Instalar addon en Stremio</span>
+        </button>
+
+        <div class="status" id="status"></div>
+
+        <div class="manual-install">
+            <h3>Instalación manual (si el botón no funciona)</h3>
+            <p>Copia esta URL y pégala en Stremio → Configuración → Addons → "Instalar desde URL":</p>
+            <div class="code-box" id="manifestUrl" onclick="copyManifestUrl()" title="Clic para copiar">
+                https://<span id="hostPlaceholder">TU_DOMINIO</span>/addon/manifest.json
+            </div>
+        </div>
+
+        <div class="footer">
+            <p>CinemaCord v0.2.x — <a href="https://github.com/MVP-Savyn/CinemaCord" style="color: #a78bfa;">GitHub</a></p>
+        </div>
+    </div>
+
+    <script>
+        // Detect host from current URL
+        const currentHost = window.location.host;
+        document.getElementById('hostPlaceholder').textContent = currentHost;
+        document.getElementById('manifestUrl').textContent = `https://${currentHost}/addon/manifest.json`;
+
+        async function installAddon() {
+            const btn = document.getElementById('btnInstall');
+            const status = document.getElementById('status');
+            const btnText = document.getElementById('btnText');
+
+            btn.disabled = true;
+            btnText.textContent = 'Instalando...';
+            status.className = 'status loading';
+            status.textContent = 'Abriendo Stremio para instalar el addon...';
+            status.style.display = 'block';
+
+            try {
+                // Try to open Stremio with the addon install URL
+                const manifestUrl = `https://${currentHost}/addon/manifest.json`;
+                const stremioUrl = `stremio://addon/${encodeURIComponent(manifestUrl)}`;
+                
+                // Try to open Stremio protocol
+                window.location.href = stremioUrl;
+                
+                // Also try web.stremio.com as fallback
+                setTimeout(() => {
+                    window.open(`https://web.stremio.com/addon/${encodeURIComponent(manifestUrl)}`, '_blank');
+                }, 500);
+
+                // Show success
+                setTimeout(() => {
+                    status.className = 'status success';
+                    status.textContent = '✅ Se ha abierto Stremio. Acepta la instalación del addon "CinemaCord Share".';
+                    btnText.textContent = 'Addon instalado ✓';
+                    btn.style.background = 'linear-gradient(135deg, #34d399, #10b981)';
+                }, 1500);
+            } catch (err) {
+                status.className = 'status error';
+                status.textContent = `Error: ${err.message}. Usa la instalación manual.`;
+                btn.disabled = false;
+                btnText.textContent = 'Reintentar';
+            }
+        }
+
+        function copyManifestUrl() {
+            const manifestUrl = `https://${currentHost}/addon/manifest.json`;
+            navigator.clipboard.writeText(manifestUrl).then(() => {
+                const box = document.getElementById('manifestUrl');
+                const originalText = box.textContent;
+                box.textContent = '¡Copiado! ✓';
+                box.style.background = 'rgba(52, 211, 153, 0.2)';
+                setTimeout(() => {
+                    box.textContent = originalText;
+                    box.style.background = '';
+                }, 2000);
+            });
+        }
+
+        // Auto-detect if we're in Stremio web
+        if (window.location.hostname.includes('stremio')) {
+            document.getElementById('btnText').textContent = 'Ya estás en Stremio - Addon listo';
+            document.getElementById('btnInstall').disabled = true;
+            document.getElementById('btnInstall').style.background = 'linear-gradient(135deg, #34d399, #10b981)';
+        }
+    </script>
+</body>
+</html>

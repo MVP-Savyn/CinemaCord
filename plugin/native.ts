@@ -179,9 +179,9 @@ function ensureStremioSessionCorsBypass(stremioSes?: any) {
         // ignore if Electron session webRequest is unavailable
     }
 }
-const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected"; data?: unknown; error?: string; }> = [];
+const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected" | "addon-share"; data?: unknown; error?: string; }> = [];
 
-function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected"; data?: unknown; error?: string; }) {
+export function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "stremio-playback-detected" | "addon-share"; data?: unknown; error?: string; }) {
     bridgeSeq += 1;
     const entry = { seq: bridgeSeq, ...ev };
     bridgeEvents.push(entry);
