@@ -429,7 +429,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
     // 8.1 Addon manifest: /addon/manifest.json
     if (pathname === "/addon/manifest.json" && (req.method === "GET" || req.method === "HEAD")) {
-        const baseUrl = url.origin;
+        // Use tunnel URL if available, otherwise local URL
+        const tunnelState = getTunnelState();
+        const baseUrl = tunnelState.running && tunnelState.publicUrl ? tunnelState.publicUrl : url.origin;
         const manifest = {
             id: "cinemacord.share",
             version: "1.0.0",
@@ -459,7 +461,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         res.writeHead(200, {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "public, max-age=3600",
-            "Access-Control-Allow-Origin": "*"
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type"
         });
         res.end(req.method === "HEAD" ? undefined : JSON.stringify(manifest, null, 2));
         return;
@@ -528,6 +532,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     sendJson(res, 404, { error: "Ruta no encontrada" });
+}
+
+export function getCinemaServerPort(): number {
+    return serverPort;
 }
 
 export async function ensureCinemaHttpServer(preferredPort = 0): Promise<{ port: number; }> {

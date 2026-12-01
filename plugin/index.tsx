@@ -36,6 +36,7 @@ type NativeApi = {
     closeViewerMirror: () => Promise<{ ok: boolean; }>;
     pollBridgeEvents: (afterSeq: number) => Promise<BridgeEventEntry[]>;
     getStatus: () => Promise<{ stremio: StremioServerStatus; tunnel: TunnelState; activeRoom: CinemaRoomSnapshot | null; hostSecret: string | null; }>;
+    getCinemaServerPortIpc: () => Promise<{ port: number }>;
     fetchPosterImage: (posterUrl?: string) => Promise<{ base64: string; mime: string; filename: string; } | null>;
     closeCinemaSession: () => Promise<{ ok: boolean; }>;
     startCloudflareLogin: () => Promise<{ ok: boolean; loginUrl?: string | null; alreadyLoggedIn?: boolean; error?: string | null; }>;
@@ -393,11 +394,46 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
         }
     });
 
+    // Install Stremio Addon card
+    const optInstallAddon = makeCard({
+        iconSvg: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+        accent: "tunnel",
+        titleText: "Instalar addon Stremio",
+        badgeText: "Addon",
+        descText: "Instala el addon 'CinemaCord Share' en Stremio para compartir lo que ves con un clic desde la app nativa.",
+        onClick: () => {
+            closeModal();
+            const native = getNative();
+            if (native?.getCinemaServerPortIpc) {
+                native.getCinemaServerPortIpc?.().then(portInfo => {
+                    const port = portInfo?.port || 0;
+                    native.getStatus?.().then(st => {
+                        const tunnelUrl = st?.tunnel?.publicUrl;
+                        const port = portInfo?.port || 0;
+                        const manifestUrl = tunnelUrl ? `${tunnelUrl}/addon/manifest.json` : `http://127.0.0.1:${port}/addon/manifest.json`;
+                        const stremioUrl = `stremio://addon/${encodeURIComponent(manifestUrl)}`;
+                        window.location.href = stremioUrl;
+                        // Also open web.stremio.com as fallback
+                        setTimeout(() => {
+                            window.open(`https://web.stremio.com/addon/${encodeURIComponent(manifestUrl)}`, '_blank');
+                        }, 500);
+                    }).catch(() => {
+                        showToast?.("No se pudo obtener la URL del túnel. Asegúrate de tener una sesión activa.");
+                    });
+                });
+            } else {
+                showToast?.("API nativa no disponible.");
+            }
+        }
+    });
+
     grid.append(
         makeSectionLabel("Fuente del contenido"),
         optStremio,
         optNative,
         optLocal,
+        makeSectionLabel("Addon Stremio"),
+        optInstallAddon,
         makeSectionLabel("Cuenta de Cloudflare (opcional)"),
         createCloudflareAuthRow()
     );

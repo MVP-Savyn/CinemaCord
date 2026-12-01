@@ -9,6 +9,7 @@ import { getDataDir } from "./nativeUtils";
 
 import {
     ensureCinemaHttpServer,
+    getCinemaServerPort,
     hostStartStremioCinema,
     roomManager,
     shutdownCinemaServer,
@@ -945,6 +946,10 @@ export async function stopOwnedStremioService(_: IpcMainInvokeEvent) {
     const res = stopStremioServiceIfOwned();
     const stremio = await getStremioStatus();
     return { ...res, stremio };
+}
+
+export async function getCinemaServerPortIpc(_: IpcMainInvokeEvent): Promise<{ port: number }> {
+    return { port: getCinemaServerPort() };
 }
 
 export async function getStatus(_: IpcMainInvokeEvent) {
