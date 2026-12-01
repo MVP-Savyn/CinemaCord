@@ -33,7 +33,12 @@ import {
     stopStremioServiceIfOwned,
     syncAddonsFromStremioAccount
 } from "./nativeStremio";
-import { getTunnelState } from "./nativeTunnel";
+import {
+    getTunnelState,
+    readCloudflareAuthState,
+    setCloudflareTunnelConfigValues,
+    startCloudflareLoginFlow
+} from "./nativeTunnel";
 import type { CinemaMediaInfo, LaunchPhase, LaunchTelemetry, MediaType, StreamShareMode, StremioStreamItem } from "./types";
 
 const FrameAndMedia = [...ImageAndMediaSrc, "frame-src", "child-src"];
@@ -173,9 +178,9 @@ function ensureStremioSessionCorsBypass(stremioSes?: any) {
         // ignore if Electron session webRequest is unavailable
     }
 }
-const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready"; data?: unknown; error?: string; }> = [];
+const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }> = [];
 
-function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready"; data?: unknown; error?: string; }) {
+function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }) {
     bridgeSeq += 1;
     const entry = { seq: bridgeSeq, ...ev };
     bridgeEvents.push(entry);
@@ -448,7 +453,7 @@ async function startCinemaFromPayloadCore(
         );
 
         if (cancelledLaunchIds.has(id) || id !== activeLaunchId) {
-            roomManager.closeActiveRoom();
+            // A newer launch owns the active room now; closing it here would kick viewers.
             throw new Error(LAUNCH_CANCELLED_ERR);
         }
 
@@ -514,6 +519,7 @@ function cancelActiveLaunchSilently() {
         phaseLabel: "",
         pct: 0
     };
+    pushBridgeEvent({ kind: "cancel" });
 }
 
 function readWindowCleanTitle(): string {
@@ -1003,6 +1009,19 @@ export async function stopTunnel(_: IpcMainInvokeEvent) {
     return getTunnelState();
 }
 
+export async function startCloudflareLogin(_: IpcMainInvokeEvent) {
+    return startCloudflareLoginFlow();
+}
+
+export async function getCloudflareAuthState(_: IpcMainInvokeEvent) {
+    return readCloudflareAuthState();
+}
+
+export async function setCloudflareTunnelConfig(_: IpcMainInvokeEvent, name: string, hostname: string) {
+    setCloudflareTunnelConfigValues(name, hostname);
+    return { ok: true };
+}
+
 export async function startCinemaSession(
     _: IpcMainInvokeEvent,
     hostName: string,
@@ -1070,7 +1089,7 @@ export async function startCinemaSession(
         );
 
         if (cancelledLaunchIds.has(id) || id !== activeLaunchId) {
-            roomManager.closeActiveRoom();
+            // A newer launch owns the active room now; closing it here would kick viewers.
             throw new Error(LAUNCH_CANCELLED_ERR);
         }
 
@@ -1352,7 +1371,8 @@ export async function joinTorrentDirectRoom(
     roomUrl: string
 ) {
     await ensureCinemaHttpServer();
-    await startStremioService().catch(() => {});
+    // Stremio Service startup & reachability are enforced cleanly inside resolveStreamPlaybackUrl
+    // only when the remote room actually uses a torrent infoHash (fail-fast with clear message).
     const snapshot = await roomManager.startViewerMirror(viewerName, roomUrl);
     appendRuntimeLog(`joinTorrentDirectRoom localToken=${snapshot.token} title="${snapshot.media?.title || ""}"`);
     return { snapshot };

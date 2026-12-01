@@ -35,6 +35,22 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown) {
     res.end(JSON.stringify(body));
 }
 
+function renderRoomUnavailableHtml(closedReason: string | null): string {
+    const known = Boolean(closedReason);
+    const message = (closedReason
+        || "No encontramos esta sala. Puede que el host haya iniciado una sesión nueva y este enlace ya no sirva.")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const retryBlock = known
+        ? ""
+        : `<p id="cc-hint" style="margin:12px 0 0;font-size:12px;opacity:.65">Reintentando automáticamente...</p>`
+        + `<button id="cc-retry" type="button" style="margin-top:14px;border:1px solid rgba(167,139,250,.45);background:rgba(110,76,240,.35);color:#f5f3ff;border-radius:9px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer">Reintentar ahora</button>`
+        + `<script>(function(){var n=0;var h=document.getElementById("cc-hint");var b=document.getElementById("cc-retry");`
+        + `function check(){fetch(location.href,{cache:"no-store"}).then(function(r){if(r.ok){location.reload();}}).catch(function(){});}`
+        + `function step(){if(n>=5){if(h){h.textContent="Si el enlace es antiguo, pide al host que comparta uno nuevo.";}return;}n++;check();setTimeout(step,2000);}`
+        + `if(b){b.onclick=function(){if(h){h.textContent="Comprobando...";}check();};}step();})();</script>`;
+    return `<!doctype html><html lang="es"><body style="background:#040308;color:#f5f3ff;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;padding:24px"><div style="max-width:420px;text-align:center;background:rgba(20,16,36,0.92);border:1px solid rgba(167,139,250,0.3);border-radius:16px;padding:24px"><h2 style="color:#a78bfa;margin:0 0 10px;font-size:18px">CinemaCord</h2><p style="margin:0;opacity:.88;font-size:14px;line-height:1.5">${message}</p>${retryBlock}</div></body></html>`;
+}
+
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
     if (req.method === "OPTIONS") {
         res.writeHead(204, {
@@ -56,9 +72,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const token = cinemaMatch[1];
         const room = roomManager.getRoom(token);
         if (!room) {
-            const closedReason = roomManager.getClosedReason(token) || "El host ha terminado la sesión.";
-            res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(`<!doctype html><html lang="es"><body style="background:#040308;color:#f5f3ff;font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;padding:24px"><div style="max-width:400px;text-align:center;background:rgba(20,16,36,0.92);border:1px solid rgba(167,139,250,0.3);border-radius:16px;padding:24px"><h2 style="color:#a78bfa;margin:0 0 10px;font-size:18px">CinemaCord</h2><p style="margin:0;opacity:.88;font-size:14px;line-height:1.5">${closedReason}</p></div></body></html>`);
+            const closedReason = roomManager.getClosedReason(token);
+            res.writeHead(404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+            res.end(req.method === "HEAD" ? undefined : renderRoomUnavailableHtml(closedReason));
             return;
         }
         const embed = url.searchParams.get("embed") === "1";

@@ -87,12 +87,23 @@ export function findStremioServiceExecutable(): { cmd: string; args: string[]; c
             return { cmd: path.join(stremio4Dir, "stremio-runtime.exe"), args: [path.join(stremio4Dir, "server.js")], cwd: stremio4Dir };
         }
     } else if (process.platform === "darwin") {
-        const candidates = [
-            "/Applications/Stremio Service.app/Contents/MacOS/stremio-service",
-            "/Applications/Stremio.app/Contents/MacOS/stremio-runtime"
+        const homeApps = path.join(os.homedir(), "Applications");
+        const appRoots = [
+            "/Applications/Stremio Service.app/Contents/MacOS",
+            path.join(homeApps, "Stremio Service.app", "Contents", "MacOS"),
+            "/Applications/Stremio.app/Contents/MacOS",
+            path.join(homeApps, "Stremio.app", "Contents", "MacOS")
         ];
-        for (const c of candidates) {
-            if (fs.existsSync(c)) return { cmd: c, args: [] };
+        for (const macDir of appRoots) {
+            const runtimeBin = path.join(macDir, "stremio-runtime");
+            const serverJs = path.join(macDir, "server.js");
+            if (fs.existsSync(runtimeBin) && fs.existsSync(serverJs)) {
+                return { cmd: runtimeBin, args: [serverJs], cwd: macDir };
+            }
+            const serviceBin = path.join(macDir, "stremio-service");
+            if (fs.existsSync(serviceBin)) {
+                return { cmd: serviceBin, args: [], cwd: macDir };
+            }
         }
     } else {
         for (const c of ["/usr/bin/stremio-service", "/usr/local/bin/stremio-service"]) {
@@ -761,6 +772,18 @@ export async function resolveStreamPlaybackUrl(stream: StremioStreamItem): Promi
     const baseUrl = getStremioServerUrl();
     const hash = stream.infoHash.toLowerCase();
     const fileIdx = typeof stream.fileIdx === "number" ? stream.fileIdx : 0;
+
+    // Ensure Stremio Service is running before attempting to register/stream the torrent.
+    // Prevents opaque "TypeError: fetch failed" errors when 127.0.0.1:11470 is not listening.
+    if (!(await isStremioServerReachable())) {
+        const started = await startStremioService();
+        if (!started.ok) {
+            throw new Error(
+                `Stremio Service no está disponible en ${baseUrl}: ${started.error || "no responde"}. ` +
+                "Instala o abre Stremio / Stremio Service y vuelve a intentarlo."
+            );
+        }
+    }
 
     // Register torrent with local Stremio streaming server with trackers + public DHT fallback
     const explicitTrackers = (stream.sources || [])

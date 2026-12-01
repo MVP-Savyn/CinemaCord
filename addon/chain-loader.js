@@ -164,10 +164,8 @@ function setupCinemaCordHooks() {
         return origHandle(channel, listener);
     };
 
-    // Extend CSP to allow CinemaCord embedded iframe (web.stremio.com + 127.0.0.1 + trycloudflare.com)
+    // Extend CSP to allow CinemaCord embedded iframe (web.stremio.com + 127.0.0.1 + trycloudflare.com + optional named hostnames)
     // AND register addon-preload.js on frames so web.stremio.com playback is captured seamlessly!
-    const cspPolicies = globalThis.__CINEMACORD_CSP_POLICIES__ || {};
-    const hostEntries = Object.entries(cspPolicies);
     const preloadPath = path.join(ADDON_DIR, "addon-preload.js");
     globalThis.__CINEMACORD_PRELOAD_PATH__ = preloadPath;
 
@@ -189,7 +187,7 @@ function setupCinemaCordHooks() {
             }
         }
 
-        if (hostEntries.length > 0) {
+        if (Object.keys(globalThis.__CINEMACORD_CSP_POLICIES__ || {}).length > 0) {
             try {
                 const wr = session.defaultSession.webRequest;
                 const origOnHeaders = wr.onHeadersReceived.bind(wr);
@@ -216,7 +214,8 @@ function setupCinemaCordHooks() {
                     const key = Object.keys(headers).find(k => k.toLowerCase() === "content-security-policy");
                     if (!key || !Array.isArray(headers[key]) || !headers[key][0]) return headers;
                     let policy = String(headers[key][0]);
-                    for (const [host, directives] of hostEntries) {
+                    const dynamicEntries = Object.entries(globalThis.__CINEMACORD_CSP_POLICIES__ || {});
+                    for (const [host, directives] of dynamicEntries) {
                         for (const dir of directives) {
                             const re = new RegExp(`(${dir}\\b[^;]*)`, "i");
                             if (re.test(policy)) {

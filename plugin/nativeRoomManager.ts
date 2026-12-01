@@ -69,12 +69,49 @@ function extractHashFromMagnet(magnetUri?: string): string {
 
 const MAX_SIGNAL_BODY = 64 * 1024;
 
+function describeNetworkError(err: unknown, targetUrl: string): string {
+    const e = err as (Error & { cause?: { code?: string; message?: string; errno?: number; }; }) | null;
+    const causeCode = e?.cause?.code || "";
+    const causeMsg = e?.cause?.message || "";
+    const baseMsg = e instanceof Error ? e.message : String(err || "error de red");
+    let hostLabel = targetUrl;
+    try {
+        hostLabel = new URL(targetUrl).host;
+    } catch { /* ignore */ }
+
+    if (causeCode === "ECONNREFUSED") {
+        return `Conexión rechazada por ${hostLabel} (¿está el servicio en ejecución?).`;
+    }
+    if (causeCode === "ENOTFOUND" || causeCode === "EAI_AGAIN") {
+        return `No se pudo resolver el dominio ${hostLabel} (comprueba tu DNS/conexión o si el túnel sigue activo).`;
+    }
+    if (causeCode === "ETIMEDOUT" || causeCode === "UND_ERR_CONNECT_TIMEOUT" || baseMsg.includes("TimeoutError") || baseMsg.includes("aborted")) {
+        return `Tiempo de espera agotado al conectar con ${hostLabel}.`;
+    }
+    if (causeCode) {
+        return `No se pudo conectar con ${hostLabel} (${causeCode}${causeMsg ? `: ${causeMsg}` : ""}).`;
+    }
+    return causeMsg ? `No se pudo conectar con ${hostLabel}: ${causeMsg}` : `No se pudo conectar con ${hostLabel}: ${baseMsg}`;
+}
+
 export class CinemaRoomManager {
     private rooms = new Map<string, CinemaRoom>();
     private closedRoomReasons = new Map<string, string>();
     private activeRoomToken: string | null = null;
     private localPort = 0;
     private publicBaseUrl: string | null = null;
+    /** Consecutive 404/410s from the remote host, avoiding false "host ended" screens on transient blips. */
+    private remoteMissStreak = new Map<string, number>();
+
+    private noteRemoteMiss(room: CinemaRoom, reason?: string): boolean {
+        const streak = (this.remoteMissStreak.get(room.token) || 0) + 1;
+        this.remoteMissStreak.set(room.token, streak);
+        if (streak >= 2) {
+            this.closeRoomByToken(room.token, reason || "El host ha terminado la sesión.");
+            return true;
+        }
+        return false;
+    }
 
     public getClosedReason(token: string): string | null {
         return this.closedRoomReasons.get(token) ?? null;
@@ -154,6 +191,7 @@ export class CinemaRoomManager {
         if (!room) return;
         try { room.remoteHost?.abort.abort(); } catch { /* ignore */ }
         room.remoteHost = null;
+        this.remoteMissStreak.delete(room.token);
         this.closedRoomReasons.set(room.token, reason);
         if (this.closedRoomReasons.size > 60) {
             const oldest = this.closedRoomReasons.keys().next().value;
@@ -364,12 +402,40 @@ export class CinemaRoomManager {
         const hostToken = tokMatch[1];
         const origin = parsed.origin;
 
-        const stateResp = await fetch(`${origin}/api/room/${encodeURIComponent(hostToken)}/state`, {
-            cache: "no-store",
-            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000)
-        });
+        const stateUrl = `${origin}/api/room/${encodeURIComponent(hostToken)}/state`;
+        let stateResp: Response | null = null;
+        let lastFetchErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            if (signal?.aborted) throw new Error("__CINEMACORD_CANCELLED__");
+            try {
+                const resp = await fetch(stateUrl, {
+                    cache: "no-store",
+                    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(attempt === 0 ? 8000 : 12000)]) : AbortSignal.timeout(attempt === 0 ? 8000 : 12000)
+                });
+                if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt === 0) {
+                    await new Promise(r => setTimeout(r, 900));
+                    continue;
+                }
+                stateResp = resp;
+                break;
+            } catch (err) {
+                if (signal?.aborted) throw new Error("__CINEMACORD_CANCELLED__");
+                lastFetchErr = err;
+                if (attempt === 0) {
+                    await new Promise(r => setTimeout(r, 800));
+                    continue;
+                }
+            }
+        }
+        if (!stateResp) {
+            throw new Error(describeNetworkError(lastFetchErr, stateUrl));
+        }
         if (!stateResp.ok) {
-            throw new Error(`No se pudo consultar la sala remota (${stateResp.status}).`);
+            const errBody = await stateResp.json().catch(() => null) as { reason?: string; error?: string; } | null;
+            if (stateResp.status === 404 || stateResp.status === 410) {
+                throw new Error(errBody?.reason || "La sala remota ya no está disponible. Pide al host un enlace nuevo.");
+            }
+            throw new Error(`No se pudo consultar la sala remota (HTTP ${stateResp.status}).`);
         }
         const hostSnap = await stateResp.json() as CinemaRoomSnapshot & { closed?: boolean; reason?: string; };
         if (hostSnap.closed || !hostSnap.token || !hostSnap.media) {
@@ -569,10 +635,12 @@ export class CinemaRoomManager {
                 signal: AbortSignal.any([remote.abort.signal, AbortSignal.timeout(6000)])
             });
             if (resp.status === 404 || resp.status === 410) {
-                this.closeRoomByToken(room.token, "El host ha terminado la sesión.");
+                const body = await resp.json().catch(() => null) as { reason?: string; } | null;
+                this.noteRemoteMiss(room, body?.reason);
                 return;
             }
             if (!resp.ok) return;
+            this.remoteMissStreak.delete(room.token);
             const snap = await resp.json() as CinemaRoomSnapshot & { closed?: boolean; reason?: string; };
             if (snap?.closed) {
                 this.closeRoomByToken(room.token, snap.reason || "El host ha terminado la sesión.");
@@ -597,11 +665,12 @@ export class CinemaRoomManager {
                     });
                     if (!resp.ok || !resp.body) {
                         if (resp.status === 404 || resp.status === 410) {
-                            this.closeRoomByToken(room.token, "El host ha terminado la sesión.");
-                            return;
+                            if (this.noteRemoteMiss(room, "El host ha terminado la sesión.")) return;
+                            throw new Error(`SSE HTTP ${resp.status}`);
                         }
                         throw new Error(`SSE HTTP ${resp.status}`);
                     }
+                    this.remoteMissStreak.delete(room.token);
                     const decoder = new TextDecoder();
                     let buf = "";
                     for await (const chunk of resp.body as AsyncIterable<Uint8Array>) {
@@ -885,6 +954,10 @@ export class CinemaRoomManager {
                 });
             } catch {
                 clearInterval(keepAlive);
+                if (room.clients.get(viewerId) === client) {
+                    room.clients.delete(viewerId);
+                    this.broadcast(room, "peer_leave", { viewerId, viewers: room.clients.size });
+                }
             }
         }, 8_000);
 
