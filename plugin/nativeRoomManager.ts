@@ -1,17 +1,19 @@
 import * as http from "node:http";
 
 import { SharedHlsPipeline } from "./nativeHlsPipeline";
-import { buildMagnetUri, getSubtitlesForMedia, resolveStreamPlaybackUrl, warmTorrentStream } from "./nativeStremio";
+import { buildMagnetUri, destroyStremioTorrent, getSubtitlesForMedia, resetStremioTorrent, resolveStreamPlaybackUrl, warmTorrentStream } from "./nativeStremio";
 import { generateRoomCode, generateToken } from "./nativeUtils";
-import type { CinemaMediaInfo, CinemaRoomSnapshot, StreamShareMode, StremioStreamItem, StremioSubtitleItem, SubtitleTrackMeta } from "./types";
+import type { CinemaMediaInfo, CinemaRoomSnapshot, StreamShareMode, StremioStreamItem, StremioSubtitleItem, SubtitleTrackMeta, ViewerProfile } from "./types";
 
 interface SseClient {
     viewerId: string;
     name: string;
+    avatar?: string;
     isHost: boolean;
     res: http.ServerResponse;
     connectedAtMs: number;
     lastSeenMs: number;
+    keepAlive?: ReturnType<typeof setInterval>;
 }
 
 interface RemoteHostSync {
@@ -24,6 +26,16 @@ interface RemoteHostSync {
     remoteClockOffsetMs: number;
     seekInFlight: boolean;
     seekQueued: boolean;
+}
+
+interface SeekBarrierInternal {
+    id: number;
+    targetSec: number;
+    epoch: number;
+    resumePaused: boolean;
+    expectedIds: Set<string>;
+    readyIds: Set<string>;
+    timer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface CinemaRoom {
@@ -44,6 +56,10 @@ export interface CinemaRoom {
     allowAllControl: boolean;
     p2pEnabled: boolean;
     viewersOverride?: number;
+    viewerListOverride?: ViewerProfile[];
+    seekBarrierSeq: number;
+    seekBarrier: SeekBarrierInternal | null;
+    pendingSeekResumePaused?: boolean | null;
     clients: Map<string, SseClient>;
     externalSubMap: Map<string, string>;
 }
@@ -94,14 +110,47 @@ function describeNetworkError(err: unknown, targetUrl: string): string {
     return causeMsg ? `No se pudo conectar con ${hostLabel}: ${causeMsg}` : `No se pudo conectar con ${hostLabel}: ${baseMsg}`;
 }
 
+function sanitizeViewerAvatar(raw?: string): string | undefined {
+    const s = String(raw || "").trim().slice(0, 260);
+    if (!s) return undefined;
+    if (/^https:\/\/cdn\.discordapp\.com\/(avatars|embed\/avatars)\//i.test(s)) {
+        return s;
+    }
+    return undefined;
+}
+
+function sanitizeViewerName(raw?: string, fallback = "Invitado"): string {
+    const s = String(raw || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 42);
+    return s || fallback;
+}
+
 export class CinemaRoomManager {
     private rooms = new Map<string, CinemaRoom>();
     private closedRoomReasons = new Map<string, string>();
     private activeRoomToken: string | null = null;
     private localPort = 0;
     private publicBaseUrl: string | null = null;
+    private subtitlePriorityLangs: [string, string] = ["Español", "English"];
+    private defaultP2pSwarmEnabled = true;
     /** Consecutive 404/410s from the remote host, avoiding false "host ended" screens on transient blips. */
     private remoteMissStreak = new Map<string, number>();
+
+    public setLanguagePriorities(priority1?: string, priority2?: string) {
+        const p1 = String(priority1 || "").trim() || "Español";
+        const p2 = String(priority2 || "").trim() || "English";
+        this.subtitlePriorityLangs = [p1, p2];
+        for (const room of this.rooms.values()) {
+            room.pipeline.setLanguagePriorities(p1, p2);
+        }
+    }
+
+    public setSubtitlePriorities(priority1?: string, priority2?: string) {
+        this.setLanguagePriorities(priority1, priority2);
+    }
+
+    public setDefaultP2pSwarmEnabled(enabled: boolean) {
+        this.defaultP2pSwarmEnabled = Boolean(enabled);
+    }
 
     private noteRemoteMiss(room: CinemaRoom, reason?: string): boolean {
         const streak = (this.remoteMissStreak.get(room.token) || 0) + 1;
@@ -144,6 +193,7 @@ export class CinemaRoomManager {
 
         const token = generateToken(10);
         const pipeline = new SharedHlsPipeline();
+        pipeline.setLanguagePriorities(this.subtitlePriorityLangs[0], this.subtitlePriorityLangs[1]);
         const room: CinemaRoom = {
             token,
             roomCode: generateRoomCode(),
@@ -160,7 +210,9 @@ export class CinemaRoomManager {
             updatedAtMs: Date.now(),
             revision: 1,
             allowAllControl: false,
-            p2pEnabled: true,
+            p2pEnabled: this.defaultP2pSwarmEnabled,
+            seekBarrierSeq: 0,
+            seekBarrier: null,
             clients: new Map(),
             externalSubMap: new Map()
         };
@@ -168,15 +220,60 @@ export class CinemaRoomManager {
             cursorSec: this.computeExpectedTime(room),
             paused: room.paused
         }));
+        pipeline.setStallHandler(resumeAtSec => {
+            void this.recoverStalledHostPipeline(room, resumeAtSec);
+        });
         this.rooms.set(token, room);
         this.activeRoomToken = token;
         return room;
+    }
+
+    private recoveringTokens = new Set<string>();
+
+    private async recoverStalledHostPipeline(room: CinemaRoom, resumeAtSec: number) {
+        if (this.getRoom(room.token) !== room || room.isMirror || room.paused || !room.media?.sourceUrl) return;
+        if (room.seekBarrier || typeof room.pendingSeekResumePaused === "boolean") return;
+        if (this.recoveringTokens.has(room.token)) return;
+        this.recoveringTokens.add(room.token);
+        const target = Math.max(0, resumeAtSec);
+        try {
+            let seekRes = null;
+            try {
+                seekRes = await room.pipeline.seek(target);
+            } catch {
+                // If local Stremio circular RAM buffer wedged (cacheSize=0), reset torrent selections and retry cleanly
+                if (this.getRoom(room.token) !== room || room.paused || !room.media?.sourceUrl) return;
+                const wasReset = await resetStremioTorrent(room.media.sourceUrl, room.media.trackers);
+                if (!wasReset || this.getRoom(room.token) !== room || room.paused) return;
+                await warmTorrentStream(room.media.sourceUrl, undefined, 256 * 1024, 10_000).catch(() => {});
+                if (this.getRoom(room.token) !== room || room.paused) return;
+                seekRes = await room.pipeline.seek(target);
+            }
+            if (!seekRes || this.getRoom(room.token) !== room || room.seekBarrier || typeof room.pendingSeekResumePaused === "boolean") {
+                return;
+            }
+            room.baseTimeSec = seekRes.startOffsetSec;
+            room.updatedAtMs = Date.now();
+            room.revision += 1;
+            this.broadcast(room, "state", this.getSnapshot(room));
+        } catch {
+            // Next governor tick will retry if pipeline remains stopped
+        } finally {
+            this.recoveringTokens.delete(room.token);
+        }
     }
 
     public closeActiveRoom() {
         const room = this.getActiveRoom();
         if (!room) return;
         this.closeRoomByToken(room.token, "El host ha terminado la sesión.");
+    }
+
+    public closeAllRooms(reason = "El host ha terminado la sesión.") {
+        for (const token of Array.from(this.rooms.keys())) {
+            this.closeRoomByToken(token, reason);
+        }
+        this.activeRoomToken = null;
     }
 
     public closeViewerMirrorIfAny() {
@@ -189,6 +286,10 @@ export class CinemaRoomManager {
     public closeRoomByToken(token: string, reason = "El host ha terminado la sesión.") {
         const room = this.rooms.get(token);
         if (!room) return;
+        if (room.seekBarrier?.timer) {
+            clearTimeout(room.seekBarrier.timer);
+        }
+        room.seekBarrier = null;
         try { room.remoteHost?.abort.abort(); } catch { /* ignore */ }
         room.remoteHost = null;
         this.remoteMissStreak.delete(room.token);
@@ -197,12 +298,29 @@ export class CinemaRoomManager {
             const oldest = this.closedRoomReasons.keys().next().value;
             if (oldest) this.closedRoomReasons.delete(oldest);
         }
+
+        const torrentHash =
+            room.media?.infoHash ||
+            extractHashFromMagnet(room.media?.magnetUri) ||
+            room.media?.sourceUrl?.match(/\/([a-f0-9]{40})\/\d+/i)?.[1] ||
+            "";
+        if (torrentHash) {
+            void destroyStremioTorrent(torrentHash);
+        }
+
         this.broadcast(room, "closed", { closed: true, reason });
         const pendingClients = Array.from(room.clients.values());
         room.clients.clear();
+        for (const client of pendingClients) {
+            if (client.keepAlive) {
+                clearInterval(client.keepAlive);
+                client.keepAlive = undefined;
+            }
+        }
         setTimeout(() => {
             for (const client of pendingClients) {
                 try { client.res.end(); } catch { /* ignore */ }
+                try { client.res.destroy(); } catch { /* ignore */ }
             }
         }, 120);
         room.pipeline.stop();
@@ -218,6 +336,24 @@ export class CinemaRoomManager {
         return Math.max(0, room.baseTimeSec + elapsed * room.playbackRate);
     }
 
+    private getViewerList(room: CinemaRoom): ViewerProfile[] {
+        if (room.isMirror && Array.isArray(room.viewerListOverride) && room.viewerListOverride.length > 0) {
+            return room.viewerListOverride;
+        }
+        const list = Array.from(room.clients.values())
+            .sort((a, b) => {
+                if (a.isHost !== b.isHost) return a.isHost ? -1 : 1;
+                return a.connectedAtMs - b.connectedAtMs;
+            })
+            .map(c => ({
+                viewerId: c.viewerId,
+                name: c.name,
+                avatar: c.avatar,
+                isHost: c.isHost
+            }));
+        return list;
+    }
+
     public getSnapshot(room: CinemaRoom): CinemaRoomSnapshot {
         const nowMs = Date.now();
         const localUrl = `http://127.0.0.1:${this.localPort}/cinema/${room.token}`;
@@ -231,6 +367,7 @@ export class CinemaRoomManager {
                     : null
             }
             : null;
+        const viewerList = this.getViewerList(room);
         return {
             token: room.token,
             roomCode: room.roomCode,
@@ -246,19 +383,73 @@ export class CinemaRoomManager {
             expectedTimeSec: Number(this.computeExpectedTime(room, nowMs).toFixed(3)),
             playbackRate: room.playbackRate,
             revision: room.revision,
-            viewers: room.viewersOverride ?? room.clients.size,
+            viewers: room.viewersOverride ?? Math.max(room.clients.size, viewerList.length),
+            viewerList,
             allowAllControl: room.allowAllControl,
             p2pEnabled: room.p2pEnabled,
+            syncBarrier: room.seekBarrier
+                ? {
+                    id: room.seekBarrier.id,
+                    targetSec: Number(room.seekBarrier.targetSec.toFixed(3)),
+                    epoch: room.seekBarrier.epoch,
+                    readyCount: room.seekBarrier.readyIds.size,
+                    totalCount: Math.max(1, room.seekBarrier.expectedIds.size),
+                    resumePaused: room.seekBarrier.resumePaused
+                }
+                : null,
             serverNowMs: nowMs
         };
     }
 
+    private canonicalSubLang(raw: string): string {
+        const s = String(raw || "").trim();
+        if (!s) return "Otros";
+        const table: Array<[RegExp, string]> = [
+            [/^(spa|spn|spl|es|es-|esp|castellano|español|spanish|latino|lat$)/i, "Español"],
+            [/^(eng|en|en-|english|ingl[eé]s)/i, "English"],
+            [/^(cat|ca|catal[aà])/i, "Català"],
+            [/^(ara|ar|arabic|[aá]rabe)/i, "العربية"],
+            [/^(por|pt|pob|pt-|portugu[eê]s|portuguese)/i, "Português"],
+            [/^(fre|fra|fr|french|franc[eé]s)/i, "Français"],
+            [/^(ger|deu|de|german|alem[aá]n)/i, "Deutsch"],
+            [/^(ita|it|italian|italiano)/i, "Italiano"],
+            [/^(jpn|ja|japanese|japon[eé]s)/i, "日本語"],
+            [/^(kor|ko|korean|coreano)/i, "한국어"],
+            [/^(chi|zho|zht|zh|chinese|chino)/i, "中文"],
+            [/^(rus|ru|russian|ruso)/i, "Русский"],
+            [/^(ces|cze|cs|czech)/i, "Čeština"],
+            [/^(dan|da|danish)/i, "Dansk"],
+            [/^(ell|gre|el|greek)/i, "Ελληνικά"],
+            [/^(eus|baq|eu|basque)/i, "Euskara"],
+            [/^(fin|fi|finnish)/i, "Suomi"],
+            [/^(glg|gl|galician)/i, "Galego"],
+            [/^(heb|he|hebrew)/i, "עברית"],
+            [/^(hun|hu|hungarian)/i, "Magyar"],
+            [/^(nld|dut|nl|dutch)/i, "Nederlands"],
+            [/^(nor|nob|nno|no|nb|norwegian)/i, "Norsk"],
+            [/^(pol|pl|polish)/i, "Polski"],
+            [/^(ron|rum|ro|romanian)/i, "Română"],
+            [/^(swe|sv|swedish)/i, "Svenska"],
+            [/^(tur|tr|turkish)/i, "Türkçe"],
+            [/^(ukr|uk|ukrainian)/i, "Українська"],
+            [/^(ind|id|indonesian)/i, "Indonesia"],
+            [/^(tha|th|thai)/i, "ไทย"],
+            [/^(vie|vi|vietnamese)/i, "Tiếng Việt"]
+        ];
+        for (const [re, name] of table) {
+            if (re.test(s)) return name;
+        }
+        return s;
+    }
+
     private populateRoomExternalSubs(room: CinemaRoom, stremioSubs: StremioSubtitleItem[]) {
         if (!stremioSubs.length || this.getRoom(room.token) !== room) return;
+        const [p1, p2] = this.subtitlePriorityLangs;
         const langRank = (lang: string) => {
-            if (/^(spa|spn|spl|es|esp|lat|es-)/i.test(lang)) return 0;
-            if (/^(eng|en|en-)/i.test(lang)) return 1;
-            if (/^(cat|ca|por|pt|pob|fre|fra|fr|ger|deu|de|ita|it)/i.test(lang)) return 2;
+            const canon = this.canonicalSubLang(lang);
+            if (p1 !== "none" && canon === p1) return 0;
+            if (p2 !== "none" && p2 !== p1 && canon === p2) return 1;
+            if (/^(spa|spn|spl|es|esp|lat|es-|eng|en|en-|cat|ca|por|pt|pob|fre|fra|fr|ger|deu|de|ita|it)/i.test(lang)) return 2;
             return 3;
         };
         const ordered = [...stremioSubs].sort((a, b) => langRank(a.lang) - langRank(b.lang));
@@ -471,6 +662,7 @@ export class CinemaRoomManager {
         this.closeActiveRoom();
         const localToken = generateToken(10);
         const pipeline = new SharedHlsPipeline();
+        pipeline.setLanguagePriorities(this.subtitlePriorityLangs[0], this.subtitlePriorityLangs[1]);
         const remoteClockOffsetMs = Date.now() - Number(hostSnap.serverNowMs || Date.now());
         const remoteSync: RemoteHostSync = {
             origin,
@@ -507,6 +699,8 @@ export class CinemaRoomManager {
             revision: 1,
             allowAllControl: Boolean(hostSnap.allowAllControl),
             p2pEnabled: false,
+            seekBarrierSeq: 0,
+            seekBarrier: null,
             clients: new Map(),
             externalSubMap: new Map()
         };
@@ -609,6 +803,9 @@ export class CinemaRoomManager {
         room.allowAllControl = Boolean(remoteSnap.allowAllControl);
         room.playbackRate = Number(remoteSnap.playbackRate || 1);
         room.viewersOverride = Math.max(1, Number(remoteSnap.viewers || 1));
+        if (Array.isArray(remoteSnap.viewerList)) {
+            room.viewerListOverride = remoteSnap.viewerList;
+        }
 
         const targetExpected = this.computeRemoteExpected(remote, remoteSnap);
         if (this.needsMirrorPipelineSeek(room, targetExpected)) {
@@ -776,11 +973,56 @@ export class CinemaRoomManager {
         return snap;
     }
 
+    private clearSeekBarrier(room: CinemaRoom) {
+        if (room.seekBarrier?.timer) {
+            clearTimeout(room.seekBarrier.timer);
+        }
+        room.seekBarrier = null;
+    }
+
+    private releaseSeekBarrier(room: CinemaRoom, barrierId: number) {
+        const barrier = room.seekBarrier;
+        if (!barrier || barrier.id !== barrierId) return;
+        if (this.getRoom(room.token) !== room) return;
+        this.clearSeekBarrier(room);
+        room.pendingSeekResumePaused = null;
+        room.paused = barrier.resumePaused;
+        room.baseTimeSec = barrier.targetSec;
+        room.updatedAtMs = Date.now();
+        room.revision += 1;
+        this.broadcast(room, "state", this.getSnapshot(room));
+    }
+
+    private checkSeekBarrierComplete(room: CinemaRoom) {
+        const barrier = room.seekBarrier;
+        if (!barrier) return;
+        const allReady = Array.from(barrier.expectedIds).every(id => barrier.readyIds.has(id) || !room.clients.has(id));
+        if (allReady) {
+            this.releaseSeekBarrier(room, barrier.id);
+        }
+    }
+
     public async applyPlaybackAction(
         room: CinemaRoom,
-        action: "play" | "pause" | "seek" | "rate" | "toggle_control" | "toggle_p2p" | "compat_transcode" | "switch_audio" | "host_tick",
-        payload: { timeSec?: number; rate?: number; allowAllControl?: boolean; p2pEnabled?: boolean; audioIndex?: number; paused?: boolean; epoch?: number; }
+        action: "play" | "pause" | "seek" | "seek_ready" | "set_profile" | "rate" | "toggle_control" | "toggle_p2p" | "compat_transcode" | "switch_audio" | "host_tick",
+        payload: { timeSec?: number; rate?: number; allowAllControl?: boolean; p2pEnabled?: boolean; audioIndex?: number; paused?: boolean; epoch?: number; barrierId?: number; viewerId?: string; name?: string; avatar?: string; }
     ): Promise<CinemaRoomSnapshot> {
+        if (action === "set_profile") {
+            const vid = String(payload.viewerId || "").trim();
+            const client = vid ? room.clients.get(vid) : undefined;
+            if (client) {
+                if (typeof payload.name === "string" && payload.name.trim()) {
+                    client.name = sanitizeViewerName(payload.name, client.name);
+                }
+                if (typeof payload.avatar === "string") {
+                    client.avatar = sanitizeViewerAvatar(payload.avatar);
+                }
+                const viewerList = this.getViewerList(room);
+                this.broadcast(room, "viewers", { viewers: viewerList.length, viewerList });
+            }
+            return this.getSnapshot(room);
+        }
+
         if (room.isMirror && room.remoteHost && (action === "play" || action === "pause" || action === "seek" || action === "rate")) {
             try {
                 await fetch(`${room.remoteHost.origin}/api/room/${encodeURIComponent(room.remoteHost.token)}/action`, {
@@ -793,20 +1035,37 @@ export class CinemaRoomManager {
             return this.getSnapshot(room);
         }
 
+        if (action === "seek_ready") {
+            const barrier = room.seekBarrier;
+            const reqId = Number(payload.barrierId || 0);
+            const vid = String(payload.viewerId || "").trim();
+            if (barrier && barrier.id === reqId && vid) {
+                barrier.readyIds.add(vid);
+                this.broadcast(room, "barrier", {
+                    id: barrier.id,
+                    readyCount: barrier.readyIds.size,
+                    totalCount: Math.max(1, barrier.expectedIds.size)
+                });
+                this.checkSeekBarrierComplete(room);
+            }
+            return this.getSnapshot(room);
+        }
+
         const nowMs = Date.now();
         const currentExpected = this.computeExpectedTime(room, nowMs);
 
         if (action === "host_tick") {
+            if (room.seekBarrier || typeof room.pendingSeekResumePaused === "boolean") {
+                return this.getSnapshot(room);
+            }
             const hls = room.pipeline.getSessionInfo();
             if (typeof payload.epoch === "number" && hls && payload.epoch !== hls.epoch) {
                 return this.getSnapshot(room);
             }
-            if (typeof payload.timeSec === "number" && Number.isFinite(payload.timeSec)) {
+            // Never let host_tick flip room.paused (only explicit play/pause actions may toggle paused, so PiP mount/unmount never toggles pause!)
+            if (!room.paused && typeof payload.timeSec === "number" && Number.isFinite(payload.timeSec)) {
                 room.baseTimeSec = Math.max(0, payload.timeSec);
                 room.updatedAtMs = nowMs;
-            }
-            if (typeof payload.paused === "boolean") {
-                room.paused = payload.paused;
             }
             const tickSnap = this.getSnapshot(room);
             // Broadcast lightweight tick only (no revision bump / no full UI reload)
@@ -823,9 +1082,10 @@ export class CinemaRoomManager {
         if (action === "switch_audio") {
             const audioIdx = Math.max(0, Math.floor(Number(payload.audioIndex) || 0));
             if (room.media?.sourceUrl) {
+                this.clearSeekBarrier(room);
                 room.baseTimeSec = currentExpected;
                 room.updatedAtMs = nowMs;
-                this.broadcast(room, "seeking", { targetSec: currentExpected });
+                this.broadcast(room, "seeking", { targetSec: currentExpected, clearCache: true });
                 const res = await room.pipeline.switchAudio(audioIdx, currentExpected);
                 if (!res) return this.getSnapshot(room);
                 room.baseTimeSec = res.startOffsetSec;
@@ -837,9 +1097,10 @@ export class CinemaRoomManager {
         } else if (action === "compat_transcode") {
             const hls = room.pipeline.getSessionInfo();
             if (!room.pipeline.isCompatForced() && hls && hls.mode !== "transcode-1080p" && room.media?.sourceUrl) {
+                this.clearSeekBarrier(room);
                 room.baseTimeSec = currentExpected;
                 room.updatedAtMs = nowMs;
-                this.broadcast(room, "seeking", { targetSec: currentExpected });
+                this.broadcast(room, "seeking", { targetSec: currentExpected, clearCache: true });
                 const compatRes = await room.pipeline.forceCompatMode(currentExpected);
                 if (!compatRes) return this.getSnapshot(room);
                 room.baseTimeSec = compatRes.startOffsetSec;
@@ -849,6 +1110,8 @@ export class CinemaRoomManager {
                 return this.getSnapshot(room);
             }
         } else if (action === "play") {
+            this.clearSeekBarrier(room);
+            room.pendingSeekResumePaused = null;
             const playAt = typeof payload.timeSec === "number" && Number.isFinite(payload.timeSec)
                 ? Math.max(0, payload.timeSec)
                 : currentExpected;
@@ -865,6 +1128,8 @@ export class CinemaRoomManager {
             room.updatedAtMs = Date.now();
             room.revision += 1;
         } else if (action === "pause") {
+            this.clearSeekBarrier(room);
+            room.pendingSeekResumePaused = null;
             room.baseTimeSec = typeof payload.timeSec === "number" && Number.isFinite(payload.timeSec)
                 ? Math.max(0, payload.timeSec)
                 : currentExpected;
@@ -884,9 +1149,30 @@ export class CinemaRoomManager {
             room.revision += 1;
         } else if (action === "seek") {
             const targetSec = Math.max(0, Number(payload.timeSec) || 0);
+            const resumePaused = typeof room.pendingSeekResumePaused === "boolean"
+                ? room.pendingSeekResumePaused
+                : (room.seekBarrier ? room.seekBarrier.resumePaused : room.paused);
+            room.pendingSeekResumePaused = resumePaused;
+            this.clearSeekBarrier(room);
+            const barrierId = ++room.seekBarrierSeq;
+
+            // Immediately abort any prior in-flight keyframe probe / FFmpeg seek so rapid clicks never hammer Stremio
+            room.pipeline.abortPendingSpawn();
+
+            // Immediately pause room and notify ALL clients to lock controls & flush stale caches
+            room.paused = true;
+            room.baseTimeSec = targetSec;
+            room.updatedAtMs = Date.now();
+            this.broadcast(room, "seeking", { targetSec, barrierId, clearCache: true });
+
+            // Brief server-side burst coalescing (140ms): if another seek arrives right away, skip launching FFmpeg for the superseded minute!
+            await new Promise(r => setTimeout(r, 140));
+            if (room.seekBarrierSeq !== barrierId || this.getRoom(room.token) !== room) {
+                return this.getSnapshot(room);
+            }
+
             const hls = room.pipeline.getSessionInfo();
             const avail = room.pipeline.getAvailableRangeSec();
-            // Direct Play seeks natively; HLS only skips FFmpeg restart when target segment ALREADY exists on disk (and wasn't pruned/idled)
             const isWithinGenerated =
                 hls &&
                 !room.pipeline.isSuspendedIdlePaused() &&
@@ -895,19 +1181,71 @@ export class CinemaRoomManager {
             const needsPipelineSeek = hls?.mode !== "direct-play" && !isWithinGenerated;
             let finalTargetSec = targetSec;
             if (needsPipelineSeek && room.media?.sourceUrl) {
-                room.baseTimeSec = targetSec;
-                room.updatedAtMs = Date.now();
-                this.broadcast(room, "seeking", { targetSec });
-                const seekRes = await room.pipeline.seek(targetSec);
-                if (!seekRes) {
+                let seekRes = null;
+                try {
+                    seekRes = await room.pipeline.seek(targetSec);
+                } catch (seekErr) {
+                    // If Stremio's circular RAM buffer (cacheSize=0) or stale selections wedged during seek, reset torrent and retry once!
+                    if (room.seekBarrierSeq !== barrierId || this.getRoom(room.token) !== room) {
+                        return this.getSnapshot(room);
+                    }
+                    const wasReset = await resetStremioTorrent(room.media.sourceUrl, room.media.trackers);
+                    if (wasReset && room.seekBarrierSeq === barrierId && this.getRoom(room.token) === room) {
+                        this.broadcast(room, "seeking", { targetSec, barrierId, clearCache: true });
+                        await warmTorrentStream(room.media.sourceUrl, undefined, 256 * 1024, 10_000).catch(() => {});
+                        if (room.seekBarrierSeq === barrierId && this.getRoom(room.token) === room) {
+                            try {
+                                seekRes = await room.pipeline.seek(targetSec);
+                            } catch {
+                                room.pendingSeekResumePaused = null;
+                                room.paused = true;
+                                room.revision += 1;
+                                this.broadcast(room, "state", this.getSnapshot(room));
+                                throw seekErr;
+                            }
+                        }
+                    } else {
+                        room.pendingSeekResumePaused = null;
+                        room.paused = true;
+                        room.revision += 1;
+                        this.broadcast(room, "state", this.getSnapshot(room));
+                        throw seekErr;
+                    }
+                }
+                if (!seekRes || room.seekBarrierSeq !== barrierId) {
                     // Superseded by a newer seek request; keep latest state untouched
                     return this.getSnapshot(room);
                 }
                 finalTargetSec = seekRes.startOffsetSec;
             }
+            if (room.seekBarrierSeq !== barrierId) {
+                return this.getSnapshot(room);
+            }
+
+            const finalEpoch = room.pipeline.getSessionInfo()?.epoch || 0;
             room.baseTimeSec = finalTargetSec;
             room.updatedAtMs = Date.now();
             room.revision += 1;
+
+            // Arm synchronized buffer barrier if any clients are connected
+            const expectedIds = new Set(room.clients.keys());
+            if (expectedIds.size > 0) {
+                room.paused = true;
+                room.seekBarrier = {
+                    id: barrierId,
+                    targetSec: finalTargetSec,
+                    epoch: finalEpoch,
+                    resumePaused,
+                    expectedIds,
+                    readyIds: new Set(),
+                    timer: setTimeout(() => {
+                        this.releaseSeekBarrier(room, barrierId);
+                    }, 12_000)
+                };
+            } else {
+                room.pendingSeekResumePaused = null;
+                room.paused = resumePaused;
+            }
         }
 
         const snap = this.getSnapshot(room);
@@ -915,7 +1253,7 @@ export class CinemaRoomManager {
         return snap;
     }
 
-    public attachSseClient(room: CinemaRoom, viewerId: string, name: string, isHost: boolean, res: http.ServerResponse) {
+    public attachSseClient(room: CinemaRoom, viewerId: string, name: string, isHost: boolean, res: http.ServerResponse, avatar?: string) {
         res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache, no-transform",
@@ -929,21 +1267,47 @@ export class CinemaRoomManager {
             res.write(`: ${" ".repeat(2048)}\n\n`);
         } catch { /* ignore */ }
 
+        const cleanName = sanitizeViewerName(name, isHost ? (room.hostName || "Host") : "Invitado");
+        const cleanAvatar = sanitizeViewerAvatar(avatar);
         const client: SseClient = {
             viewerId,
-            name,
+            name: cleanName,
+            avatar: cleanAvatar,
             isHost,
             res,
             connectedAtMs: Date.now(),
             lastSeenMs: Date.now()
         };
+        const prevClient = room.clients.get(viewerId);
+        if (prevClient) {
+            if (prevClient.keepAlive) {
+                clearInterval(prevClient.keepAlive);
+                prevClient.keepAlive = undefined;
+            }
+            try { prevClient.res.end(); } catch { /* ignore */ }
+            try { prevClient.res.destroy(); } catch { /* ignore */ }
+        }
         room.clients.set(viewerId, client);
 
-        // Send initial room snapshot + existing peers for WebRTC P2P swarm
+        // Send initial room snapshot + existing peers (marking hostPeerId for direct WebRTC segment delivery)
         this.sendEvent(res, "state", this.getSnapshot(room));
         const peerIds = Array.from(room.clients.keys()).filter(id => id !== viewerId);
-        this.sendEvent(res, "peers", { peers: peerIds });
-        this.broadcast(room, "peer_join", { viewerId, viewers: room.clients.size }, viewerId);
+        const hostPeerId = Array.from(room.clients.values()).find(c => c.isHost)?.viewerId || null;
+        this.sendEvent(res, "peers", { peers: peerIds, hostPeerId });
+        const joinViewerList = this.getViewerList(room);
+        this.broadcast(room, "peer_join", { viewerId, isHost, viewers: joinViewerList.length, viewerList: joinViewerList }, viewerId);
+
+        const cleanupDisconnectedClient = () => {
+            if (room.clients.get(viewerId) === client) {
+                room.clients.delete(viewerId);
+                if (room.seekBarrier) {
+                    room.seekBarrier.expectedIds.delete(viewerId);
+                    this.checkSeekBarrierComplete(room);
+                }
+                const leaveViewerList = this.getViewerList(room);
+                this.broadcast(room, "peer_leave", { viewerId, viewers: leaveViewerList.length, viewerList: leaveViewerList });
+            }
+        };
 
         const keepAlive = setInterval(() => {
             try {
@@ -954,20 +1318,18 @@ export class CinemaRoomManager {
                 });
             } catch {
                 clearInterval(keepAlive);
-                if (room.clients.get(viewerId) === client) {
-                    room.clients.delete(viewerId);
-                    this.broadcast(room, "peer_leave", { viewerId, viewers: room.clients.size });
-                }
+                cleanupDisconnectedClient();
             }
         }, 8_000);
+        client.keepAlive = keepAlive;
 
-        res.on("close", () => {
+        const onDisconnect = () => {
             clearInterval(keepAlive);
-            if (room.clients.get(viewerId) === client) {
-                room.clients.delete(viewerId);
-                this.broadcast(room, "peer_leave", { viewerId, viewers: room.clients.size });
-            }
-        });
+            client.keepAlive = undefined;
+            cleanupDisconnectedClient();
+        };
+        res.on("close", onDisconnect);
+        res.on("error", onDisconnect);
     }
 
     public relaySignal(room: CinemaRoom, fromId: string, toId: string, signal: unknown): boolean {
@@ -992,7 +1354,12 @@ export class CinemaRoomManager {
             try {
                 client.res.write(payload);
             } catch {
+                if (client.keepAlive) {
+                    clearInterval(client.keepAlive);
+                    client.keepAlive = undefined;
+                }
                 room.clients.delete(id);
+                try { client.res.destroy(); } catch { /* ignore */ }
             }
         }
     }

@@ -138,6 +138,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
                 return;
             }
             const stream = fs.createReadStream(resolved.filePath, { highWaterMark: 256 * 1024 });
+            const destroyStream = () => { if (!stream.destroyed) stream.destroy(); };
+            res.on("close", destroyStream);
+            res.on("error", destroyStream);
             stream.on("error", () => { try { res.end(); } catch {} });
             stream.pipe(res);
         } catch {
@@ -167,8 +170,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
         if (/^https?:\/\//i.test(sourceUrl)) {
             const abort = new AbortController();
-            const onClose = () => abort.abort();
-            req.on("close", onClose);
+            let streaming = false;
+            const onPreClose = () => abort.abort();
+            res.on("close", onPreClose);
             try {
                 const fwdHeaders: Record<string, string> = {};
                 if (typeof req.headers.range === "string") fwdHeaders.Range = req.headers.range;
@@ -193,7 +197,23 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
                     return;
                 }
                 const nodeStream = Readable.fromWeb(up.body as any);
-                nodeStream.on("error", () => { try { res.end(); } catch {} });
+                streaming = true;
+                const cleanupPipe = () => {
+                    if (!res.writableEnded) {
+                        abort.abort();
+                    }
+                    if (!nodeStream.destroyed) {
+                        nodeStream.destroy();
+                    }
+                };
+                res.off("close", onPreClose);
+                res.on("close", cleanupPipe);
+                res.on("error", cleanupPipe);
+                nodeStream.on("error", () => {
+                    if (!res.writableEnded) {
+                        try { res.end(); } catch {}
+                    }
+                });
                 nodeStream.pipe(res);
             } catch {
                 if (!res.headersSent) {
@@ -201,7 +221,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
                     res.end();
                 }
             } finally {
-                req.off("close", onClose);
+                if (!streaming) {
+                    res.off("close", onPreClose);
+                }
             }
             return;
         }
@@ -222,7 +244,12 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
                     "Access-Control-Allow-Origin": "*"
                 });
                 if (req.method === "HEAD") { res.end(); return; }
-                fs.createReadStream(sourceUrl, { start, end }).pipe(res);
+                const s = fs.createReadStream(sourceUrl, { start, end });
+                const destroyLocal = () => { if (!s.destroyed) s.destroy(); };
+                res.on("close", destroyLocal);
+                res.on("error", destroyLocal);
+                s.on("error", () => { try { res.end(); } catch {} });
+                s.pipe(res);
             } else {
                 res.writeHead(200, {
                     "Content-Type": sourceUrl.endsWith(".webm") ? "video/webm" : "video/mp4",
@@ -231,7 +258,12 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
                     "Access-Control-Allow-Origin": "*"
                 });
                 if (req.method === "HEAD") { res.end(); return; }
-                fs.createReadStream(sourceUrl).pipe(res);
+                const s = fs.createReadStream(sourceUrl);
+                const destroyLocal = () => { if (!s.destroyed) s.destroy(); };
+                res.on("close", destroyLocal);
+                res.on("error", destroyLocal);
+                s.on("error", () => { try { res.end(); } catch {} });
+                s.pipe(res);
             }
         } catch {
             res.writeHead(404);
@@ -250,7 +282,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             const vtt = await room.pipeline.extractEmbeddedSubtitleVtt(Number(idxStr));
             res.writeHead(200, {
                 "Content-Type": "text/vtt; charset=utf-8",
-                "Cache-Control": "public, max-age=3600",
+                "Cache-Control": "no-store",
                 "Access-Control-Allow-Origin": "*"
             });
             res.end(vtt);
@@ -286,10 +318,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const room = roomManager.getRoom(sseMatch[1]);
         if (!room) return sendJson(res, 404, { error: "Sala no encontrada" });
         const viewerId = (url.searchParams.get("viewerId") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 48) || `v_${Date.now()}`;
-        const name = (url.searchParams.get("name") || "Espectador").slice(0, 32);
+        const name = (url.searchParams.get("name") || "").slice(0, 42);
+        const avatar = (url.searchParams.get("avatar") || "").slice(0, 260);
         const hostKey = url.searchParams.get("host") || url.searchParams.get("hostSecret") || "";
         const isHost = hostKey.length > 0 && hostKey === room.hostSecret;
-        roomManager.attachSseClient(room, viewerId, name, isHost, res);
+        roomManager.attachSseClient(room, viewerId, name, isHost, res, avatar);
         return;
     }
 
@@ -314,7 +347,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const room = roomManager.getRoom(actionMatch[1]);
         if (!room) return sendJson(res, 404, { error: "Sala no encontrada" });
         const body = await readJsonBody<{
-            action?: "play" | "pause" | "seek" | "rate" | "toggle_control" | "toggle_p2p" | "compat_transcode" | "switch_audio" | "host_tick" | "close_room";
+            action?: "play" | "pause" | "seek" | "seek_ready" | "set_profile" | "rate" | "toggle_control" | "toggle_p2p" | "compat_transcode" | "switch_audio" | "host_tick" | "close_room";
             timeSec?: number;
             rate?: number;
             allowAllControl?: boolean;
@@ -322,6 +355,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             audioIndex?: number;
             paused?: boolean;
             epoch?: number;
+            barrierId?: number;
+            viewerId?: string;
+            name?: string;
+            avatar?: string;
             hostSecret?: string;
         }>(req);
         if (!body || !body.action) return sendJson(res, 400, { error: "Acción inválida" });
@@ -329,7 +366,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const headerSecret = String(req.headers["x-host-secret"] || "");
         const isHost = (body.hostSecret === room.hostSecret) || (headerSecret === room.hostSecret);
         const viewerAllowedLocalAction = Boolean(room.isMirror && body.action === "switch_audio");
-        if (!isHost && !room.allowAllControl && body.action !== "compat_transcode" && !viewerAllowedLocalAction) {
+        if (!isHost && !room.allowAllControl && body.action !== "compat_transcode" && body.action !== "seek_ready" && body.action !== "set_profile" && !viewerAllowedLocalAction) {
             return sendJson(res, 403, { error: "Solo el host puede controlar la reproducción." });
         }
         if (!isHost && (body.action === "toggle_control" || body.action === "toggle_p2p" || body.action === "host_tick" || (body.action === "close_room" && !room.isMirror))) {
@@ -424,11 +461,10 @@ export async function hostStartStremioCinema(
     }
     if (signal?.aborted) throw new Error("__CINEMACORD_CANCELLED__");
 
-    // Start Cloudflare Tunnel in parallel with torrent warmup + FFmpeg so startup is never serial-blocked
-    const initialTunnel = getTunnelState();
-    const tunnelPromise: Promise<TunnelState> = (ensurePublicTunnel && !initialTunnel.running)
+    // Start Cloudflare Tunnel in parallel with torrent warmup + FFmpeg (single-flight deduplicated in nativeTunnel)
+    const tunnelPromise: Promise<TunnelState> = ensurePublicTunnel
         ? startCinemaTunnel().catch(() => getTunnelState())
-        : Promise.resolve(initialTunnel);
+        : Promise.resolve(getTunnelState());
 
     const room = roomManager.createOrGetActiveRoom(hostName, streamMode);
     let snapshot = await roomManager.startMedia(room, media, stream, signal, onStage);
@@ -443,11 +479,18 @@ export async function hostStartStremioCinema(
         roomManager.setServerEndpoint(serverPort, tunnel.publicUrl);
         snapshot = roomManager.getSnapshot(room);
     } else if (ensurePublicTunnel) {
-        void tunnelPromise.then(t => {
-            if (t.running && t.publicUrl && roomManager.getActiveRoom() === room) {
-                roomManager.setServerEndpoint(serverPort, t.publicUrl);
+        void tunnelPromise.then(async t => {
+            let finalTunnel = t;
+            if ((!finalTunnel.running || !finalTunnel.publicUrl) && roomManager.getActiveRoom() === room) {
+                await new Promise(r => setTimeout(r, 1500));
+                if (roomManager.getActiveRoom() === room) {
+                    finalTunnel = await startCinemaTunnel().catch(() => getTunnelState());
+                }
+            }
+            if (finalTunnel.running && finalTunnel.publicUrl && roomManager.getActiveRoom() === room) {
+                roomManager.setServerEndpoint(serverPort, finalTunnel.publicUrl);
                 const updated = roomManager.getSnapshot(room);
-                if (updated.publicUrl) onTunnelReady?.(t, updated.publicUrl, updated.token);
+                if (updated.publicUrl) onTunnelReady?.(finalTunnel, updated.publicUrl, updated.token);
             }
         });
     }

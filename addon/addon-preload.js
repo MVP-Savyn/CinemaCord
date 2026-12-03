@@ -7,6 +7,66 @@
  * duplicate local player/hlsv2 transcode, and hands the stream to CinemaCord.
  */
 (function () {
+    // Expose CinemaCord pop-out PiP window bridge when loaded in frameless Electron popout (?popout=1)
+    try {
+        const searchStr = String(globalThis.location && globalThis.location.search || "");
+        if (/[?&]popout=1(?:&|$)/i.test(searchStr)) {
+            const electron = require("electron");
+            const contextBridge = electron.contextBridge;
+            const ipcRenderer = electron.ipcRenderer;
+            if (contextBridge && ipcRenderer && typeof ipcRenderer.send === "function") {
+                contextBridge.exposeInMainWorld("__CINEMACORD_POPOUT__", {
+                    dragStart() {
+                        try { ipcRenderer.send("cinemacord:pip-drag-start"); } catch {}
+                    },
+                    dragMove() {
+                        try { ipcRenderer.send("cinemacord:pip-drag-move"); } catch {}
+                    },
+                    dragEnd() {
+                        try { ipcRenderer.send("cinemacord:pip-drag-end"); } catch {}
+                    },
+                    resizeStart(relX, relY) {
+                        try { ipcRenderer.send("cinemacord:pip-resize-start", { relX, relY }); } catch {}
+                    },
+                    resizeMove() {
+                        try { ipcRenderer.send("cinemacord:pip-resize-move"); } catch {}
+                    },
+                    resizeEnd() {
+                        try { ipcRenderer.send("cinemacord:pip-resize-end"); } catch {}
+                    },
+                    moveTo(x, y) {
+                        try { ipcRenderer.send("cinemacord:pip-move", { x, y }); } catch {}
+                    },
+                    resizeTo(bounds) {
+                        try { ipcRenderer.send("cinemacord:pip-resize", bounds); } catch {}
+                    },
+                    setAspectRatio(ratio) {
+                        try { ipcRenderer.send("cinemacord:pip-aspect", ratio); } catch {}
+                    },
+                    dock() {
+                        try { ipcRenderer.send("cinemacord:pip-dock"); } catch {}
+                    },
+                    closeRoom() {
+                        try { ipcRenderer.send("cinemacord:pip-close-room"); } catch {}
+                    },
+                    toggleFullscreen() {
+                        try { ipcRenderer.send("cinemacord:pip-fs"); } catch {}
+                    },
+                    toggleNetworkHud(enabled) {
+                        try { ipcRenderer.send("cinemacord:pip-hud", Boolean(enabled)); } catch {}
+                    },
+                    reportPresence(data) {
+                        try { ipcRenderer.send("cinemacord:pip-presence", data); } catch {}
+                    },
+                    reportVolume(volume) {
+                        try { ipcRenderer.send("cinemacord:pip-volume", volume); } catch {}
+                    }
+                });
+            }
+            return;
+        }
+    } catch {}
+
     // Expose Electron webUtils.getPathForFile inside Discord main window (so dragged video files on Voice Call resolve disk path without needing any other plugin)
     try {
         const curHost = String(globalThis.location && globalThis.location.hostname || "").toLowerCase();
@@ -282,14 +342,23 @@
             }
         }
 
+        function isBlockedStremioMediaUrl(rawUrl) {
+            if (!rawUrl || typeof rawUrl !== "string") return false;
+            return /^https?:\\/\\/(?:127\\.0\\.0\\.1|localhost):11470\\/(?:hlsv2\\/|[a-f0-9]{40}\\/\\d+(?:\\/?(?:\\?.*)?)?$)/i.test(rawUrl);
+        }
+
         // Hook main-world fetch()
         const origFetch = globalThis.fetch;
         if (typeof origFetch === "function") {
             globalThis.fetch = function (input, init) {
+                let urlStr = "";
                 try {
-                    const urlStr = typeof input === "string" ? input : (input && input.url ? String(input.url) : "");
+                    urlStr = typeof input === "string" ? input : (input && input.url ? String(input.url) : "");
                     inspectLocalServerUrl(urlStr);
                 } catch {}
+                if (isBlockedStremioMediaUrl(urlStr)) {
+                    return Promise.reject(new DOMException("Intercepted by CinemaCord", "AbortError"));
+                }
                 return origFetch.apply(this, arguments);
             };
         }
@@ -299,9 +368,13 @@
         if (OrigXHR && OrigXHR.prototype && typeof OrigXHR.prototype.open === "function") {
             const origOpen = OrigXHR.prototype.open;
             OrigXHR.prototype.open = function (method, url) {
+                const urlStr = String(url || "");
                 try {
-                    inspectLocalServerUrl(String(url || ""));
+                    inspectLocalServerUrl(urlStr);
                 } catch {}
+                if (isBlockedStremioMediaUrl(urlStr)) {
+                    return origOpen.call(this, method, "about:blank");
+                }
                 return origOpen.apply(this, arguments);
             };
         }

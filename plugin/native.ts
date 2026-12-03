@@ -24,6 +24,7 @@ import {
     getStreamsForMedia,
     getStremioLibrary,
     getStremioServerUrl,
+    getStremioServiceInstallGuide,
     getStremioStatus,
     loginStremioAccount,
     logoutStremioAccount,
@@ -56,6 +57,52 @@ CspPolicies["m.media-amazon.com"] = ImageAndMediaSrc;
 CspPolicies["*.media-amazon.com"] = ImageAndMediaSrc;
 CspPolicies["image.tmdb.org"] = ImageAndMediaSrc;
 CspPolicies["*.strem.io"] = ImageAndMediaSrc;
+CspPolicies["cdn.discordapp.com"] = ImageAndMediaSrc;
+CspPolicies["https://cdn.discordapp.com"] = ImageAndMediaSrc;
+
+type PersistedPrefs = {
+    volumePercent?: number;
+    streamMode?: StreamShareMode;
+};
+
+function getPrefsFilePath(): string {
+    return path.join(getDataDir(), "cinemacord-prefs.json");
+}
+
+function readPersistedPrefs(): PersistedPrefs {
+    try {
+        const raw = fs.readFileSync(getPrefsFilePath(), "utf8");
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return {};
+        const out: PersistedPrefs = {};
+        const vp = Number((parsed as any).volumePercent);
+        if (Number.isFinite(vp) && vp >= 0 && vp <= 100) {
+            out.volumePercent = Math.round(vp);
+        }
+        if ((parsed as any).streamMode === "tunnel" || (parsed as any).streamMode === "torrent-direct") {
+            out.streamMode = (parsed as any).streamMode;
+        }
+        return out;
+    } catch {
+        return {};
+    }
+}
+
+function writePersistedPrefs(patch: Partial<PersistedPrefs>) {
+    try {
+        const cur = readPersistedPrefs();
+        const next: PersistedPrefs = { ...cur };
+        if (typeof patch.volumePercent === "number" && Number.isFinite(patch.volumePercent)) {
+            next.volumePercent = Math.max(0, Math.min(100, Math.round(patch.volumePercent)));
+        }
+        if (patch.streamMode === "tunnel" || patch.streamMode === "torrent-direct") {
+            next.streamMode = patch.streamMode;
+        }
+        const fp = getPrefsFilePath();
+        fs.mkdirSync(path.dirname(fp), { recursive: true });
+        fs.writeFileSync(fp, JSON.stringify(next, null, 2), "utf8");
+    } catch {}
+}
 
 function appendRuntimeLog(msg: string) {
     try {
@@ -66,6 +113,7 @@ function appendRuntimeLog(msg: string) {
 }
 
 app.once("before-quit", () => {
+    closePipPopoutSilent();
     destroyStremioView();
     shutdownCinemaServer();
     stopStremioServiceIfOwned();
@@ -93,7 +141,15 @@ let telemetrySeq = 0;
 let closingForStartedPlayback = false;
 let pendingWebTitle = "";
 let pendingTitleResolvers: Array<(title: string) => void> = [];
+let pendingTunnelStopTimer: NodeJS.Timeout | null = null;
 const cancelledLaunchIds = new Set<number>();
+
+function cancelPendingTunnelStop() {
+    if (pendingTunnelStopTimer) {
+        clearTimeout(pendingTunnelStopTimer);
+        pendingTunnelStopTimer = null;
+    }
+}
 let stremioSessionCorsConfigured = false;
 
 function ensureStremioSessionCorsBypass(stremioSes?: any) {
@@ -124,6 +180,28 @@ function ensureStremioSessionCorsBypass(stremioSes?: any) {
             }
             return "";
         };
+
+        stremioSes.webRequest.onBeforeRequest((details: any, callback: any) => {
+            try {
+                const rawUrl = String(details.url || "");
+                const method = String(details.method || "GET").toUpperCase();
+                const isLocalStremio = /^https?:\/\/(?:127\.0\.0\.1|localhost):11470\//i.test(rawUrl);
+                if (isLocalStremio) {
+                    // Block Stremio Web's built-in /hlsv2/ transcoder and direct media GETs so StremioService NEVER
+                    // spawns hidden background ffmpeg transcoders pinned at 00:00 fighting CinemaCord for the 45 MB RAM buffer!
+                    const isHlsV2 = /^https?:\/\/(?:127\.0\.0\.1|localhost):11470\/hlsv2\//i.test(rawUrl);
+                    const isDirectMediaRead = (method === "GET" || method === "HEAD") &&
+                        /^https?:\/\/(?:127\.0\.0\.1|localhost):11470\/[a-f0-9]{40}\/\d+(?:\/?(?:\?.*)?)?$/i.test(rawUrl);
+                    if (isHlsV2 || isDirectMediaRead) {
+                        callback({ cancel: true });
+                        return;
+                    }
+                }
+            } catch {
+                // fall through
+            }
+            callback({ cancel: false });
+        });
 
         stremioSes.webRequest.onBeforeSendHeaders((details: any, callback: any) => {
             if (shouldInjectCors(details.url)) {
@@ -178,9 +256,10 @@ function ensureStremioSessionCorsBypass(stremioSes?: any) {
         // ignore if Electron session webRequest is unavailable
     }
 }
-const bridgeEvents: Array<{ seq: number; kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }> = [];
+type BridgeEventKind = "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "pip-popout-closed" | "pip-presence" | "pip-hud" | "pip-volume" | "rpc-join";
+const bridgeEvents: Array<{ seq: number; kind: BridgeEventKind; data?: unknown; error?: string; }> = [];
 
-function pushBridgeEvent(ev: { kind: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel"; data?: unknown; error?: string; }) {
+function pushBridgeEvent(ev: { kind: BridgeEventKind; data?: unknown; error?: string; }) {
     bridgeSeq += 1;
     const entry = { seq: bridgeSeq, ...ev };
     bridgeEvents.push(entry);
@@ -336,6 +415,7 @@ async function startCinemaFromPayloadCore(
     streamMode: StreamShareMode = lastStreamMode
 ) {
     const id = launchId ?? ++activeLaunchId;
+    cancelPendingTunnelStop();
     if (!launchId) {
         activeLaunchStartedAt = Date.now();
     }
@@ -426,6 +506,7 @@ async function startCinemaFromPayloadCore(
                 subtitle,
                 poster,
                 background,
+                logo: logoUrl,
                 filename: payload.filename
             },
             {
@@ -637,7 +718,16 @@ function ensureBridgeIpcRegistered() {
                 try { externalStremioWin.close(); } catch {}
                 externalStremioWin = null;
             }
-            appendRuntimeLog(`started room token=${res.snapshot.token} title="${res.snapshot.media?.title || ""}" publicUrl=${res.snapshot.publicUrl || "pending"}`);
+            // Refresh snapshot & tunnel state in case the tunnel finished during title resolution
+            const liveRoom = roomManager.getActiveRoom();
+            const liveTunnel = getTunnelState();
+            if (liveRoom && liveRoom.token === res.snapshot.token) {
+                res.snapshot = roomManager.getSnapshot(liveRoom);
+            }
+            if (liveTunnel.running && liveTunnel.publicUrl) {
+                res.tunnel = liveTunnel;
+            }
+            appendRuntimeLog(`started room token=${res.snapshot.token} title="${res.snapshot.media?.title || ""}" publicUrl=${res.snapshot.publicUrl || "pending"} tunnelStatus=${liveTunnel.status}${liveTunnel.error ? ` err="${liveTunnel.error}"` : ""}`);
             pushBridgeEvent({ kind: "started", data: res });
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -648,12 +738,36 @@ function ensureBridgeIpcRegistered() {
     });
 }
 
-export async function setRuntimeOptions(_: IpcMainInvokeEvent, opts: { allowHevcPassthrough?: boolean; streamMode?: StreamShareMode; }) {
+export async function setRuntimeOptions(
+    _: IpcMainInvokeEvent,
+    opts: {
+        allowHevcPassthrough?: boolean;
+        streamMode?: StreamShareMode;
+        languagePriority1?: string;
+        languagePriority2?: string;
+        subtitlePriority1?: string;
+        subtitlePriority2?: string;
+        enableP2pSwarm?: boolean;
+        savedVolumePercent?: number;
+    }
+) {
     if (typeof opts?.allowHevcPassthrough === "boolean") {
         setAllowHevcPassthrough(opts.allowHevcPassthrough);
     }
     if (opts?.streamMode === "tunnel" || opts?.streamMode === "torrent-direct") {
         lastStreamMode = opts.streamMode;
+        writePersistedPrefs({ streamMode: opts.streamMode });
+    }
+    const p1 = opts?.languagePriority1 || opts?.subtitlePriority1;
+    const p2 = opts?.languagePriority2 || opts?.subtitlePriority2;
+    if (p1 || p2) {
+        roomManager.setLanguagePriorities(p1, p2);
+    }
+    if (typeof opts?.enableP2pSwarm === "boolean") {
+        roomManager.setDefaultP2pSwarmEnabled(opts.enableP2pSwarm);
+    }
+    if (typeof opts?.savedVolumePercent === "number" && Number.isFinite(opts.savedVolumePercent)) {
+        writePersistedPrefs({ volumePercent: opts.savedVolumePercent });
     }
     return { ok: true };
 }
@@ -920,6 +1034,10 @@ export async function initCinema(_: IpcMainInvokeEvent, stremioServerUrl?: strin
     if (autoStartService) {
         await startStremioService().catch(() => {});
     }
+    const persisted = readPersistedPrefs();
+    if (persisted.streamMode) {
+        lastStreamMode = persisted.streamMode;
+    }
     const { port } = await ensureCinemaHttpServer();
     const stremio = await getStremioStatus();
     const tunnel = getTunnelState();
@@ -930,7 +1048,9 @@ export async function initCinema(_: IpcMainInvokeEvent, stremioServerUrl?: strin
         serviceInstalled: Boolean(findStremioServiceExecutable()),
         tunnel,
         activeRoom: active ? roomManager.getSnapshot(active) : null,
-        hostSecret: (active && !active.isMirror) ? active.hostSecret : null
+        hostSecret: (active && !active.isMirror) ? active.hostSecret : null,
+        savedVolumePercent: typeof persisted.volumePercent === "number" ? persisted.volumePercent : 50,
+        savedStreamMode: persisted.streamMode || "tunnel"
     };
 }
 
@@ -1015,6 +1135,10 @@ export async function startCloudflareLogin(_: IpcMainInvokeEvent) {
 
 export async function getCloudflareAuthState(_: IpcMainInvokeEvent) {
     return readCloudflareAuthState();
+}
+
+export async function getStremioServiceInstallInfo(_: IpcMainInvokeEvent) {
+    return getStremioServiceInstallGuide();
 }
 
 export async function setCloudflareTunnelConfig(_: IpcMainInvokeEvent, name: string, hostname: string) {
@@ -1137,12 +1261,19 @@ export async function openExternalStremioWindow(
     if (streamMode === "tunnel" || streamMode === "torrent-direct") {
         lastStreamMode = streamMode;
     }
+    cancelPendingTunnelStop();
     ensureBridgeIpcRegistered();
     appendRuntimeLog(`openExternalStremioWindow host=${lastHostName} tunnel=${lastEnsureTunnel} mode=${lastStreamMode}`);
     await startStremioService().catch(() => {});
     await ensureCinemaHttpServer();
     if (lastEnsureTunnel) {
-        void startCinemaTunnel().catch(() => {});
+        void startCinemaTunnel()
+            .then(t => {
+                if (!t.running && t.error) {
+                    appendRuntimeLog(`tunnel prestart error: ${t.error}`);
+                }
+            })
+            .catch(() => {});
     }
 
     if (externalStremioWin && !externalStremioWin.isDestroyed()) {
@@ -1294,7 +1425,6 @@ async function launchLocalFileCore(hostName: string, rawPath: string, ensurePubl
         throw new Error(`Formato no compatible (${ext}). Usa MKV, MP4, WebM, MOV, AVI, M4V o TS.`);
     }
 
-    lastStreamMode = "tunnel";
     const meta = await resolveLocalMediaMeta(filePath);
     return startCinemaFromPayloadCore(
         hostName,
@@ -1406,14 +1536,428 @@ export async function fetchPosterImage(_: IpcMainInvokeEvent, posterUrl?: string
     }
 }
 
+type PipBrowserWindow = BrowserWindow & {
+    setPosition?: (x: number, y: number, animate?: boolean) => void;
+    setBounds?: (bounds: { x: number; y: number; width: number; height: number; }, animate?: boolean) => void;
+    getBounds?: () => { x: number; y: number; width: number; height: number; };
+    setAspectRatio?: (aspectRatio: number) => void;
+    setAlwaysOnTop?: (flag: boolean, level?: string) => void;
+    setMenuBarVisibility?: (visible: boolean) => void;
+    isFullScreen?: () => boolean;
+    setFullScreen?: (flag: boolean) => void;
+    on?: (event: string, listener: (...args: any[]) => void) => void;
+    loadURL?: (url: string) => Promise<void>;
+    close?: () => void;
+};
+
+let pipPopoutWin: PipBrowserWindow | null = null;
+let pipPopoutAspectRatio = 16 / 9;
+let pipPopoutIpcRegistered = false;
+let pipPopoutCloseReason: "dock" | "close" | "silent" = "dock";
+let lastPipPopoutBounds: { x: number; y: number; width: number; height: number; } | null = null;
+let pipDragOrigin: { cursorX: number; cursorY: number; x: number; y: number; width: number; height: number; } | null = null;
+let pipResizeOrigin: {
+    cursorX: number;
+    cursorY: number;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    anchorLeft: boolean;
+    anchorTop: boolean;
+} | null = null;
+
+function getElectronScreen(): { getCursorScreenPoint?: () => { x: number; y: number; }; } | null {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const electronMod = require("electron") as { screen?: { getCursorScreenPoint?: () => { x: number; y: number; }; }; };
+        return electronMod?.screen || null;
+    } catch {
+        return null;
+    }
+}
+
+function clampAspectRatio(raw?: number): number {
+    if (!Number.isFinite(raw) || !raw || raw <= 0) return 16 / 9;
+    return Math.max(0.4, Math.min(3.2, Number(raw)));
+}
+
+function closePipPopoutSilent() {
+    pipDragOrigin = null;
+    pipResizeOrigin = null;
+    if (!pipPopoutWin || pipPopoutWin.isDestroyed()) {
+        pipPopoutWin = null;
+        return;
+    }
+    try {
+        const b = pipPopoutWin.getBounds?.();
+        if (b && b.width >= 200 && b.height >= 100) lastPipPopoutBounds = b;
+    } catch {}
+    pipPopoutCloseReason = "silent";
+    try { pipPopoutWin.close?.(); } catch {}
+    pipPopoutWin = null;
+}
+
+function ensurePipPopoutIpcRegistered() {
+    if (pipPopoutIpcRegistered) return;
+    pipPopoutIpcRegistered = true;
+
+    ipcMain.on("cinemacord:pip-drag-start", () => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed() || pipPopoutWin.isFullScreen?.()) return;
+        const pt = getElectronScreen()?.getCursorScreenPoint?.();
+        const b = pipPopoutWin.getBounds?.();
+        if (!pt || !b) return;
+        pipResizeOrigin = null;
+        pipDragOrigin = { cursorX: pt.x, cursorY: pt.y, x: b.x, y: b.y, width: b.width, height: b.height };
+    });
+
+    ipcMain.on("cinemacord:pip-drag-move", () => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed() || !pipDragOrigin || pipPopoutWin.isFullScreen?.()) return;
+        const pt = getElectronScreen()?.getCursorScreenPoint?.();
+        if (!pt) return;
+        const nx = Math.round(pipDragOrigin.x + (pt.x - pipDragOrigin.cursorX));
+        const ny = Math.round(pipDragOrigin.y + (pt.y - pipDragOrigin.cursorY));
+        try {
+            pipPopoutWin.setBounds?.({
+                x: nx,
+                y: ny,
+                width: pipDragOrigin.width,
+                height: pipDragOrigin.height
+            }, false);
+            lastPipPopoutBounds = { x: nx, y: ny, width: pipDragOrigin.width, height: pipDragOrigin.height };
+        } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-drag-end", () => {
+        pipDragOrigin = null;
+    });
+
+    ipcMain.on("cinemacord:pip-resize-start", (_ev, info: { relX?: number; relY?: number; }) => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed() || pipPopoutWin.isFullScreen?.()) return;
+        const pt = getElectronScreen()?.getCursorScreenPoint?.();
+        const b = pipPopoutWin.getBounds?.();
+        if (!pt || !b) return;
+        pipDragOrigin = null;
+        const relX = typeof info?.relX === "number" ? info.relX : 0.9;
+        const relY = typeof info?.relY === "number" ? info.relY : 0.9;
+        pipResizeOrigin = {
+            cursorX: pt.x,
+            cursorY: pt.y,
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+            anchorLeft: relX < 0.5,
+            anchorTop: relY < 0.5
+        };
+    });
+
+    ipcMain.on("cinemacord:pip-resize-move", () => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed() || !pipResizeOrigin || pipPopoutWin.isFullScreen?.()) return;
+        const pt = getElectronScreen()?.getCursorScreenPoint?.();
+        if (!pt) return;
+        const o = pipResizeOrigin;
+        const ar = pipPopoutAspectRatio;
+        const dx = pt.x - o.cursorX;
+        const dy = pt.y - o.cursorY;
+        const signedDx = o.anchorLeft ? -dx : dx;
+        const signedDy = o.anchorTop ? -dy : dy;
+        const deltaW = Math.abs(signedDx) >= Math.abs(signedDy * ar) ? signedDx : (signedDy * ar);
+
+        const nextW = Math.max(240, Math.min(1920, Math.round(o.width + deltaW)));
+        const nextH = Math.max(110, Math.round(nextW / ar));
+        const nextX = o.anchorLeft ? Math.round(o.x + o.width - nextW) : o.x;
+        const nextY = o.anchorTop ? Math.round(o.y + o.height - nextH) : o.y;
+        try {
+            pipPopoutWin.setBounds?.({ x: nextX, y: nextY, width: nextW, height: nextH }, false);
+            lastPipPopoutBounds = { x: nextX, y: nextY, width: nextW, height: nextH };
+        } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-resize-end", () => {
+        pipResizeOrigin = null;
+    });
+
+    ipcMain.on("cinemacord:pip-move", (_ev, pos: { x?: number; y?: number; }) => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed()) return;
+        const x = Number(pos?.x);
+        const y = Number(pos?.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        try {
+            const cur = pipPopoutWin.getBounds?.();
+            if (cur) {
+                pipPopoutWin.setBounds?.({ x: Math.round(x), y: Math.round(y), width: cur.width, height: cur.height }, false);
+            } else {
+                pipPopoutWin.setPosition?.(Math.round(x), Math.round(y), false);
+            }
+        } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-resize", (_ev, b: { x?: number; y?: number; width?: number; height?: number; }) => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed()) return;
+        const x = Number(b?.x);
+        const y = Number(b?.y);
+        const width = Math.max(240, Math.round(Number(b?.width) || 420));
+        const height = Math.max(120, Math.round(width / pipPopoutAspectRatio));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        try {
+            pipPopoutWin.setBounds?.({ x: Math.round(x), y: Math.round(y), width, height }, false);
+        } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-aspect", (_ev, ratio: number) => {
+        const next = clampAspectRatio(ratio);
+        if (Math.abs(next - pipPopoutAspectRatio) < 0.005) return;
+        pipPopoutAspectRatio = next;
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed() || pipPopoutWin.isFullScreen?.()) return;
+        try {
+            pipPopoutWin.setAspectRatio?.(next);
+            const cur = pipPopoutWin.getBounds?.();
+            if (cur) {
+                const nextH = Math.max(110, Math.round(cur.width / next));
+                if (Math.abs(nextH - cur.height) >= 2) {
+                    pipPopoutWin.setBounds?.({ x: cur.x, y: cur.y, width: cur.width, height: nextH }, false);
+                }
+            }
+        } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-dock", () => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed()) return;
+        pipPopoutCloseReason = "dock";
+        try { pipPopoutWin.close?.(); } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-close-room", () => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed()) return;
+        pipPopoutCloseReason = "close";
+        try { pipPopoutWin.close?.(); } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-fs", () => {
+        if (!pipPopoutWin || pipPopoutWin.isDestroyed()) return;
+        try {
+            pipPopoutWin.setFullScreen?.(!pipPopoutWin.isFullScreen?.());
+        } catch {}
+    });
+
+    ipcMain.on("cinemacord:pip-hud", (_ev, enabled: boolean) => {
+        pushBridgeEvent({ kind: "pip-hud", data: { enabled: Boolean(enabled) } });
+    });
+
+    ipcMain.on("cinemacord:pip-presence", (_ev, data: unknown) => {
+        if (data && typeof data === "object") {
+            pushBridgeEvent({ kind: "pip-presence", data });
+        }
+    });
+
+    ipcMain.on("cinemacord:pip-volume", (_ev, volume: number) => {
+        const v = Number(volume);
+        if (Number.isFinite(v) && v >= 0 && v <= 1) {
+            const pct = Math.round(v * 100);
+            writePersistedPrefs({ volumePercent: pct });
+            pushBridgeEvent({ kind: "pip-volume", data: { volume: pct / 100 } });
+        }
+    });
+}
+
+let rpcExternalHookInstalled = false;
+function installRpcExternalUrlHook() {
+    if (rpcExternalHookInstalled) return;
+    rpcExternalHookInstalled = true;
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const electronMod = require("electron") as {
+            shell?: { openExternal?: (url: string, options?: unknown) => Promise<void>; };
+        };
+        const sh = electronMod?.shell;
+        if (!sh || typeof sh.openExternal !== "function") return;
+        const origOpenExternal = sh.openExternal.bind(sh);
+        sh.openExternal = async (rawUrl: string, options?: unknown) => {
+            try {
+                const s = String(rawUrl || "").trim();
+                if (/^https?:\/\/[^\s]+\/cinema\/[A-Za-z0-9_-]+/i.test(s) && /[?&]rpc=1(?:&|$)/i.test(s)) {
+                    const parsed = new URL(s);
+                    parsed.searchParams.delete("rpc");
+                    parsed.searchParams.delete("vc");
+                    parsed.searchParams.delete("gc");
+                    const cleanRoomUrl = parsed.toString();
+                    const mainWin = getMainDiscordWindow();
+                    try { (mainWin as any)?.show?.(); (mainWin as any)?.focus?.(); } catch {}
+                    pushBridgeEvent({
+                        kind: "rpc-join",
+                        data: { url: cleanRoomUrl }
+                    });
+                    return;
+                }
+            } catch {}
+            return origOpenExternal(rawUrl, options);
+        };
+    } catch {}
+}
+try {
+    void (app as unknown as { whenReady?: () => Promise<void>; })?.whenReady?.().then(() => installRpcExternalUrlHook());
+} catch {}
+
+export async function openPipPopoutWindow(
+    _: IpcMainInvokeEvent,
+    rawUrl: string,
+    opts?: {
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        aspectRatio?: number;
+        title?: string;
+        showNetworkHud?: boolean;
+        turnConfig?: { urls: string; username?: string; credential?: string; } | null;
+        subtitlePrefs?: { defaultLang: string; priority1: string; priority2: string; disableOnPriority1Audio?: boolean; } | null;
+    }
+) {
+    ensurePipPopoutIpcRegistered();
+    closePipPopoutSilent();
+
+    const url = String(rawUrl || "").trim();
+    if (!/^https?:\/\//i.test(url)) {
+        throw new Error("URL de reproductor inválida para PiP externo.");
+    }
+    const popoutUrl = /[?&]popout=1(?:&|$)/i.test(url)
+        ? url
+        : `${url}${url.includes("?") ? "&" : "?"}popout=1`;
+
+    pipPopoutAspectRatio = clampAspectRatio(opts?.aspectRatio);
+    const defaultW = lastPipPopoutBounds?.width || Number(opts?.width) || 480;
+    const width = Math.max(260, Math.min(1280, Math.round(defaultW)));
+    const height = Math.max(110, Math.round(width / pipPopoutAspectRatio));
+    const initX = lastPipPopoutBounds ? lastPipPopoutBounds.x : (Number.isFinite(opts?.x) ? Math.round(Number(opts!.x)) : undefined);
+    const initY = lastPipPopoutBounds ? lastPipPopoutBounds.y : (Number.isFinite(opts?.y) ? Math.round(Number(opts!.y)) : undefined);
+    const preloadPath = (globalThis as { __CINEMACORD_PRELOAD_PATH__?: string; }).__CINEMACORD_PRELOAD_PATH__;
+
+    pipPopoutCloseReason = "dock";
+    const win = new BrowserWindow({
+        width,
+        height,
+        ...(typeof initX === "number" && typeof initY === "number" ? { x: initX, y: initY } : {}),
+        minWidth: 240,
+        minHeight: Math.max(110, Math.round(240 / pipPopoutAspectRatio)),
+        frame: false,
+        alwaysOnTop: true,
+        resizable: true,
+        movable: true,
+        hasShadow: true,
+        roundedCorners: true,
+        backgroundColor: "#000000",
+        title: opts?.title || "CinemaCord PiP",
+        autoHideMenuBar: true,
+        webPreferences: {
+            preload: preloadPath || undefined,
+            contextIsolation: true,
+            sandbox: false,
+            autoplayPolicy: "no-user-gesture-required"
+        }
+    }) as PipBrowserWindow;
+
+    try { win.setMenuBarVisibility?.(false); } catch {}
+    try { win.setAlwaysOnTop?.(true, "floating"); } catch {}
+    try { win.setAspectRatio?.(pipPopoutAspectRatio); } catch {}
+
+    // Enforce exact video aspect ratio cleanly on Windows frameless corner/edge resizing
+    win.on?.("will-resize", (event: any, newBounds: { x: number; y: number; width: number; height: number; }, details: any) => {
+        if (win.isFullScreen?.()) return;
+        const ar = pipPopoutAspectRatio;
+        const cur = win.getBounds?.();
+        if (!cur) return;
+        const edge = String((details as { edge?: string; } | undefined)?.edge || "");
+        let targetW = Math.max(240, newBounds.width);
+        let targetH = Math.max(110, Math.round(targetW / ar));
+        if (edge === "top" || edge === "bottom") {
+            targetH = Math.max(110, newBounds.height);
+            targetW = Math.max(240, Math.round(targetH * ar));
+        }
+        if (Math.abs(targetW - newBounds.width) > 2 || Math.abs(targetH - newBounds.height) > 2) {
+            event.preventDefault();
+            const x = edge.includes("left") ? (cur.x + cur.width - targetW) : newBounds.x;
+            const y = edge.includes("top") ? (cur.y + cur.height - targetH) : newBounds.y;
+            try { win.setBounds?.({ x: Math.round(x), y: Math.round(y), width: targetW, height: targetH }, false); } catch {}
+        }
+    });
+
+    (win.webContents as any)?.on?.("did-finish-load", () => {
+        const initMsg = {
+            type: "CINEMACORD_HOST_STATE",
+            pip: true,
+            maximized: false,
+            canPopout: false,
+            showNetworkHud: Boolean(opts?.showNetworkHud),
+            turnConfig: opts?.turnConfig || null,
+            subtitlePrefs: opts?.subtitlePrefs || null
+        };
+        try {
+            void win.webContents.executeJavaScript(`window.postMessage(${JSON.stringify(initMsg)}, "*");`).catch(() => {});
+        } catch {}
+    });
+
+    win.on?.("closed", () => {
+        pipDragOrigin = null;
+        pipResizeOrigin = null;
+        const reason = pipPopoutCloseReason;
+        if (pipPopoutWin === win) pipPopoutWin = null;
+        if (reason !== "silent") {
+            pushBridgeEvent({ kind: "pip-popout-closed", data: { reason } });
+        }
+    });
+
+    pipPopoutWin = win;
+    void win.loadURL?.(popoutUrl);
+    return { ok: true };
+}
+
+export async function updatePipPopoutAspectRatio(_: IpcMainInvokeEvent, ratio: number) {
+    const next = clampAspectRatio(ratio);
+    pipPopoutAspectRatio = next;
+    if (pipPopoutWin && !pipPopoutWin.isDestroyed() && !pipPopoutWin.isFullScreen?.()) {
+        try {
+            pipPopoutWin.setAspectRatio?.(next);
+            const cur = pipPopoutWin.getBounds?.();
+            if (cur) {
+                const nextH = Math.max(110, Math.round(cur.width / next));
+                if (Math.abs(nextH - cur.height) >= 2) {
+                    pipPopoutWin.setBounds?.({ x: cur.x, y: cur.y, width: cur.width, height: nextH }, false);
+                }
+            }
+        } catch {}
+    }
+    return { ok: true };
+}
+
+export async function closePipPopoutWindow(_: IpcMainInvokeEvent) {
+    closePipPopoutSilent();
+    return { ok: true };
+}
+
 export async function closeCinemaSession(_: IpcMainInvokeEvent) {
+    if (activeLaunchId > 0) {
+        cancelledLaunchIds.add(activeLaunchId);
+    }
+    currentTelemetry = makeIdleTelemetry();
+    closePipPopoutSilent();
     destroyStremioView();
     if (externalStremioWin && !externalStremioWin.isDestroyed()) {
         try { externalStremioWin.close(); } catch {}
         externalStremioWin = null;
     }
     try { activeLaunchAbort?.abort(); } catch {}
-    roomManager.closeActiveRoom();
+    activeLaunchAbort = null;
+    roomManager.closeAllRooms("El host ha terminado la sesión.");
+    // Give SSE "closed" broadcast ~250ms to reach remote viewers, then stop cloudflared cleanly
+    // ONLY if the user hasn't already started another stream or opened Stremio again.
+    cancelPendingTunnelStop();
+    pendingTunnelStopTimer = setTimeout(() => {
+        pendingTunnelStopTimer = null;
+        if (!roomManager.getActiveRoom() && !externalStremioWin && !currentTelemetry.active) {
+            stopCinemaTunnel();
+        }
+    }, 250);
     stopStremioServiceIfOwned();
     return { ok: true };
 }

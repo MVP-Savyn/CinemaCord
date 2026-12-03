@@ -46,6 +46,8 @@ function removeNamedTunnelCspPolicy(host?: string) {
 }
 
 let tunnelProc: ChildProcess | null = null;
+let tunnelGeneration = 0;
+let inFlightTunnelStart: Promise<TunnelState> | null = null;
 let tunnelState: TunnelState = {
     running: false,
     publicUrl: null,
@@ -355,12 +357,17 @@ interface SpawnTunnelResult {
 function spawnTunnel(
     binPath: string,
     args: string[],
+    myGen: number,
     matchPublicUrl: (text: string) => string | null,
     onUrlFound: (url: string) => void,
     readyRe?: RegExp,
     timeoutMs = 25_000
 ): Promise<SpawnTunnelResult> {
     return new Promise(resolve => {
+        if (myGen !== tunnelGeneration) {
+            resolve({ publicUrl: null, ready: false, error: "Túnel reemplazado antes de iniciar." });
+            return;
+        }
         const proc = spawn(binPath, args, {
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true
@@ -368,6 +375,7 @@ function spawnTunnel(
         tunnelProc = proc;
 
         let settled = false;
+        let foundUrl: string | null = null;
         let stderrTail = "";
         let readyTimer: NodeJS.Timeout | null = null;
         const finish = (result: SpawnTunnelResult) => {
@@ -379,31 +387,49 @@ function spawnTunnel(
         };
 
         const timeout = setTimeout(() => {
+            if (myGen !== tunnelGeneration) {
+                finish({ publicUrl: null, ready: false, error: "Túnel cancelado." });
+                return;
+            }
             finish({
-                publicUrl: readyRe ? null : tunnelState.publicUrl,
-                ready: !readyRe && Boolean(tunnelState.publicUrl),
+                publicUrl: readyRe ? null : (foundUrl || tunnelState.publicUrl),
+                ready: !readyRe && Boolean(foundUrl || tunnelState.publicUrl),
                 error: "Timeout esperando la URL pública de Cloudflare Tunnel."
             });
         }, timeoutMs);
 
         const handleOutput = (chunk: Buffer) => {
+            if (myGen !== tunnelGeneration) return;
             const text = chunk.toString("utf8");
             stderrTail = `${stderrTail}${text}`.slice(-4000);
 
-            if (!tunnelState.publicUrl) {
+            if (!foundUrl) {
                 const matchedUrl = matchPublicUrl(text);
                 if (matchedUrl) {
+                    foundUrl = matchedUrl;
                     onUrlFound(matchedUrl);
                     if (!readyRe) {
                         if (readyTimer) clearTimeout(readyTimer);
-                        readyTimer = setTimeout(() => finish({ publicUrl: tunnelState.publicUrl, ready: true }), 150);
+                        readyTimer = setTimeout(() => {
+                            if (myGen !== tunnelGeneration) {
+                                finish({ publicUrl: null, ready: false, error: "Túnel cancelado." });
+                                return;
+                            }
+                            finish({ publicUrl: foundUrl, ready: true });
+                        }, 150);
                     }
                 }
             }
 
-            if (readyRe && readyRe.test(text) && tunnelState.publicUrl) {
+            if (readyRe && readyRe.test(text) && (foundUrl || tunnelState.publicUrl)) {
                 if (readyTimer) clearTimeout(readyTimer);
-                readyTimer = setTimeout(() => finish({ publicUrl: tunnelState.publicUrl, ready: true }), 250);
+                readyTimer = setTimeout(() => {
+                    if (myGen !== tunnelGeneration) {
+                        finish({ publicUrl: null, ready: false, error: "Túnel cancelado." });
+                        return;
+                    }
+                    finish({ publicUrl: foundUrl || tunnelState.publicUrl, ready: true });
+                }, 250);
             }
         };
 
@@ -416,10 +442,11 @@ function spawnTunnel(
         });
 
         proc.on("exit", code => {
+            const isCurrent = tunnelProc === proc && myGen === tunnelGeneration;
             if (tunnelProc === proc) tunnelProc = null;
             if (!settled) {
-                if (tunnelState.publicUrl && !readyRe) {
-                    finish({ publicUrl: tunnelState.publicUrl, ready: true });
+                if (isCurrent && foundUrl && !readyRe) {
+                    finish({ publicUrl: foundUrl, ready: true });
                 } else {
                     const tail = stderrTail.trim().split(/\r?\n/).slice(-3).join(" ").slice(0, 300);
                     finish({
@@ -428,7 +455,8 @@ function spawnTunnel(
                         error: `cloudflared finalizó inesperadamente (código ${code ?? "?"})${tail ? `: ${tail}` : ""}`
                     });
                 }
-            } else if (tunnelState.running) {
+            } else if (isCurrent && tunnelState.running) {
+                // Only clear live tunnelState if THIS process is still the active tunnel!
                 tunnelState.running = false;
                 tunnelState.status = "stopped";
                 tunnelState.publicUrl = null;
@@ -437,50 +465,72 @@ function spawnTunnel(
     });
 }
 
-async function startQuickTunnel(localPort: number, binPath: string, priorError?: string | null): Promise<TunnelState> {
-    tunnelState.mode = "quick";
-    const result = await spawnTunnel(
-        binPath,
-        ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${localPort}`],
-        text => text.match(QUICK_TUNNEL_URL_RE)?.[0] || null,
-        url => {
+async function startQuickTunnel(localPort: number, binPath: string, myGen: number, priorError?: string | null): Promise<TunnelState> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        if (myGen !== tunnelGeneration) return getTunnelState();
+        if (attempt > 0) {
+            if (tunnelProc) {
+                try { tunnelProc.kill(); } catch { /* ignore */ }
+                tunnelProc = null;
+            }
+            await new Promise(r => setTimeout(r, 1500));
+            if (myGen !== tunnelGeneration) return getTunnelState();
+        }
+        tunnelState.mode = "quick";
+        const result = await spawnTunnel(
+            binPath,
+            ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${localPort}`],
+            myGen,
+            text => text.match(QUICK_TUNNEL_URL_RE)?.[0] || null,
+            url => {
+                if (myGen !== tunnelGeneration) return;
+                tunnelState = {
+                    running: true,
+                    publicUrl: url,
+                    status: "running",
+                    error: null,
+                    binaryInstalled: true,
+                    mode: "quick"
+                };
+            }
+        );
+
+        if (myGen !== tunnelGeneration) return getTunnelState();
+
+        if (result.ready && result.publicUrl) {
+            if (priorError) {
+                tunnelState.error = priorError;
+            }
+            return getTunnelState();
+        }
+
+        if (attempt === 1) {
             tunnelState = {
-                running: true,
-                publicUrl: url,
-                status: "running",
-                error: null,
+                running: false,
+                publicUrl: null,
+                status: "error",
+                error: result.error || priorError || "No se pudo iniciar el túnel rápido de Cloudflare.",
                 binaryInstalled: true,
                 mode: "quick"
             };
+            if (tunnelProc) {
+                try { tunnelProc.kill(); } catch { /* ignore */ }
+                tunnelProc = null;
+            }
+            return getTunnelState();
         }
-    );
-
-    if (result.ready && result.publicUrl) {
-        if (priorError) {
-            tunnelState.error = priorError;
-        }
-        return getTunnelState();
     }
-
-    tunnelState = {
-        running: false,
-        publicUrl: null,
-        status: "error",
-        error: result.error || priorError || "No se pudo iniciar el túnel rápido de Cloudflare.",
-        binaryInstalled: true,
-        mode: "quick"
-    };
-    stopCloudflareTunnel();
     return getTunnelState();
 }
 
-async function startNamedTunnel(localPort: number, binPath: string, config: NamedTunnelConfig): Promise<TunnelState> {
+async function startNamedTunnel(localPort: number, binPath: string, config: NamedTunnelConfig, myGen: number): Promise<TunnelState> {
     tunnelState.mode = "named";
     const namedUrl = `https://${config.hostname}`;
     tunnelState.publicUrl = namedUrl;
     addNamedTunnelCspPolicy(namedUrl);
 
     const prepError = await ensureNamedTunnelResources(binPath, config);
+    if (myGen !== tunnelGeneration) return getTunnelState();
     if (prepError) {
         removeNamedTunnelCspPolicy(namedUrl);
         return {
@@ -503,11 +553,14 @@ async function startNamedTunnel(localPort: number, binPath: string, config: Name
             `http://127.0.0.1:${localPort}`,
             config.name
         ],
+        myGen,
         () => null,
         () => { /* fixed hostname */ },
         NAMED_TUNNEL_READY_RE,
         18_000
     );
+
+    if (myGen !== tunnelGeneration) return getTunnelState();
 
     if (result.ready && tunnelState.publicUrl) {
         tunnelState = {
@@ -536,8 +589,13 @@ export async function startCloudflareTunnel(localPort: number): Promise<TunnelSt
     if (tunnelProc && tunnelState.running && tunnelState.publicUrl) {
         return getTunnelState();
     }
+    // Single-flight deduplication: if a tunnel startup is already in progress, await it instead of killing it!
+    if (inFlightTunnelStart) {
+        return inFlightTunnelStart;
+    }
 
     stopCloudflareTunnel();
+    const myGen = ++tunnelGeneration;
     tunnelState = {
         running: false,
         publicUrl: null,
@@ -547,33 +605,64 @@ export async function startCloudflareTunnel(localPort: number): Promise<TunnelSt
         mode: "quick"
     };
 
-    const binPath = await ensureCloudflaredInstalled();
-    const named = loadNamedTunnelConfig();
-    const canUseNamed = Boolean(named && isCloudflareLoggedIn());
+    const run = (async (): Promise<TunnelState> => {
+        try {
+            const binPath = await ensureCloudflaredInstalled();
+            if (myGen !== tunnelGeneration) return getTunnelState();
+            const named = loadNamedTunnelConfig();
+            const canUseNamed = Boolean(named && isCloudflareLoggedIn());
 
-    if (named && canUseNamed) {
-        const namedState = await startNamedTunnel(localPort, binPath, named);
-        if (namedState.running) return namedState;
+            if (named && canUseNamed) {
+                const namedState = await startNamedTunnel(localPort, binPath, named, myGen);
+                if (myGen !== tunnelGeneration) return getTunnelState();
+                if (namedState.running) return namedState;
 
-        const fallbackReason = namedState.error
-            ? `${namedState.error} Se usó el túnel rápido como respaldo.`
-            : "Se usó el túnel rápido como respaldo.";
-        stopCloudflareTunnel();
-        tunnelState = {
-            running: false,
-            publicUrl: null,
-            status: "starting",
-            error: null,
-            binaryInstalled: true,
-            mode: "quick"
-        };
-        return startQuickTunnel(localPort, binPath, fallbackReason);
-    }
+                const fallbackReason = namedState.error
+                    ? `${namedState.error} Se usó el túnel rápido como respaldo.`
+                    : "Se usó el túnel rápido como respaldo.";
+                if (tunnelProc) {
+                    try { tunnelProc.kill(); } catch { /* ignore */ }
+                    tunnelProc = null;
+                }
+                removeNamedTunnelCspPolicy();
+                tunnelState = {
+                    running: false,
+                    publicUrl: null,
+                    status: "starting",
+                    error: null,
+                    binaryInstalled: true,
+                    mode: "quick"
+                };
+                return await startQuickTunnel(localPort, binPath, myGen, fallbackReason);
+            }
 
-    return startQuickTunnel(localPort, binPath, null);
+            return await startQuickTunnel(localPort, binPath, myGen, null);
+        } catch (err) {
+            if (myGen === tunnelGeneration) {
+                tunnelState = {
+                    running: false,
+                    publicUrl: null,
+                    status: "error",
+                    error: err instanceof Error ? err.message : String(err),
+                    binaryInstalled: Boolean(findCloudflaredBinary()),
+                    mode: tunnelState.mode || "quick"
+                };
+            }
+            return getTunnelState();
+        } finally {
+            if (myGen === tunnelGeneration) {
+                inFlightTunnelStart = null;
+            }
+        }
+    })();
+
+    inFlightTunnelStart = run;
+    return run;
 }
 
 export function stopCloudflareTunnel() {
+    tunnelGeneration += 1;
+    inFlightTunnelStart = null;
     if (tunnelProc) {
         try { tunnelProc.kill(); } catch { /* ignore */ }
         tunnelProc = null;

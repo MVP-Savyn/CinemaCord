@@ -1,6 +1,6 @@
 {
   "name": "cinemacord",
-  "version": "0.2.5",
+  "version": "0.2.0",
   "private": true,
   "description": "Modo Cine integrado en llamadas de voz de Discord impulsado por Stremio, HLS/fMP4 compartido y P2P WebRTC",
   "type": "module",
@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build:addon": "node addon/build-addon.mjs",
     "build:clients": "node addon/fetch-clients.mjs",
-    "build:win": "node addon/fetch-clients.mjs && \"%LOCALAPPDATA%\\Programs\\Inno Setup 6\\ISCC.exe\" installer/CinemaCord.iss",
+    "build:win": "node addon/fetch-clients.mjs --force && \"%LOCALAPPDATA%\\Programs\\Inno Setup 6\\ISCC.exe\" installer/CinemaCord.iss",
     "dev:server": "node --experimental-strip-types dev/standalone-server.ts"
   },
   "devDependencies": {

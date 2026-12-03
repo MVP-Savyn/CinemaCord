@@ -8,6 +8,7 @@ param(
     [string]$ClientsDir = "$env:LOCALAPPDATA\CinemaCord\clients",
     [ValidateSet("auto", "vencord", "equicord", "existing")]
     [string]$Mode = "auto",
+    [switch]$SkipClientDownload,
     [switch]$Uninstall,
     [switch]$RestartDiscord
 )
@@ -121,6 +122,77 @@ function Detect-ExistingPatcher([object[]]$DiscordInstalls) {
     return $null
 }
 
+function Test-ValidAsarFile([string]$Path) {
+    if (-not (Test-Path $Path)) { return $false }
+    try {
+        $info = Get-Item -Path $Path -ErrorAction Stop
+        if ($info.Length -lt 65536) { return $false }
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $null = $br.ReadUInt32()
+            $null = $br.ReadUInt32()
+            $null = $br.ReadUInt32()
+            $jsonSize = $br.ReadUInt32()
+            if ($jsonSize -lt 16 -or $jsonSize -gt 10485760) { return $false }
+            $hdrBytes = $br.ReadBytes([int]$jsonSize)
+            $hdrText = [System.Text.Encoding]::UTF8.GetString($hdrBytes)
+            return ($hdrText.Contains('"patcher.js"') -and $hdrText.Contains('"preload.js"') -and $hdrText.Contains('"renderer.js"'))
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Download-LatestVencord([string]$DestDist) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cinemacord-vencord-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+    try {
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add("User-Agent", "CinemaCord-Installer/2.0")
+        foreach ($f in @("patcher.js", "preload.js", "renderer.js", "renderer.css")) {
+            $dstFile = Join-Path $tmpDir $f
+            $wc.DownloadFile("https://github.com/Vendicated/Vencord/releases/latest/download/$f", $dstFile)
+            if (-not (Test-Path $dstFile) -or (Get-Item $dstFile).Length -lt 1024) {
+                throw "Archivo descargado inválido para Vencord: $f"
+            }
+        }
+        if (-not (Test-UsablePatcher (Join-Path $tmpDir "patcher.js"))) {
+            throw "patcher.js descargado de Vencord no es válido."
+        }
+        Write-Utf8NoBom (Join-Path $tmpDir "package.json") "{}"
+        New-Item -ItemType Directory -Force -Path $DestDist | Out-Null
+        Copy-Item -Path (Join-Path $tmpDir "*") -Destination $DestDist -Recurse -Force
+        return $true
+    } finally {
+        Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    }
+}
+
+function Download-LatestEquicord([string]$DestAsar) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("cinemacord-equicord-" + [Guid]::NewGuid().ToString("N") + ".asar")
+    try {
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add("User-Agent", "CinemaCord-Installer/2.0")
+        $wc.DownloadFile("https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar", $tmpFile)
+        if (-not (Test-ValidAsarFile $tmpFile)) {
+            throw "desktop.asar descargado de Equicord no es válido."
+        }
+        $parent = Split-Path -Parent $DestAsar
+        if ($parent -and -not (Test-Path $parent)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        Move-Item -Path $tmpFile -Destination $DestAsar -Force
+        return $true
+    } finally {
+        Remove-Item -Force $tmpFile -ErrorAction SilentlyContinue
+    }
+}
+
 function Install-Client([ValidateSet("Vencord", "Equicord")][string]$ClientName) {
     $clientBase = Join-Path $env:APPDATA $ClientName
     if ($ClientName -eq "Vencord") {
@@ -132,24 +204,29 @@ function Install-Client([ValidateSet("Vencord", "Equicord")][string]$ClientName)
         # Clean up stale 2024-07-18 vencord.asar left by older builds so it cannot shadow dist\patcher.js
         Remove-Item -Force (Join-Path $clientBase "vencord.asar") -ErrorAction SilentlyContinue
 
-        if (Test-Path (Join-Path $srcDist "patcher.js")) {
-            Copy-Item -Path (Join-Path $srcDist "*") -Destination $destDist -Recurse -Force
-            Write-Host "[CinemaCord] Vencord instalado en $destDist desde paquete offline."
-        } elseif (-not (Test-UsablePatcher $patcherPath)) {
-            Write-Host "[CinemaCord] Descargando Vencord actual desde GitHub..."
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $wc = New-Object System.Net.WebClient
-            $wc.Headers.Add("User-Agent", "CinemaCord-Installer/1.0")
-            foreach ($f in @("patcher.js", "preload.js", "renderer.js", "renderer.css")) {
-                $wc.DownloadFile("https://github.com/Vendicated/Vencord/releases/latest/download/$f", (Join-Path $destDist $f))
+        $downloaded = $false
+        if (-not $SkipClientDownload -or -not (Test-UsablePatcher $patcherPath)) {
+            try {
+                Write-Host "[CinemaCord] Descargando la última versión oficial de Vencord desde GitHub..."
+                $downloaded = Download-LatestVencord $destDist
+                if ($downloaded) {
+                    Write-Host "[CinemaCord] Última versión de Vencord instalada en $destDist."
+                }
+            } catch {
+                Write-Warning "[CinemaCord] No se pudo descargar la última versión de Vencord desde GitHub ($_). Usando copia offline..."
             }
-            Write-Utf8NoBom (Join-Path $destDist "package.json") "{}"
-            Write-Host "[CinemaCord] Vencord descargado en $destDist."
-        } else {
-            Write-Host "[CinemaCord] Usando Vencord existente en $patcherPath."
         }
 
-        if (-not (Test-Path $patcherPath)) {
+        if (-not $downloaded) {
+            if (Test-Path (Join-Path $srcDist "patcher.js")) {
+                Copy-Item -Path (Join-Path $srcDist "*") -Destination $destDist -Recurse -Force
+                Write-Host "[CinemaCord] Vencord instalado en $destDist desde paquete offline de respaldo."
+            } elseif (Test-UsablePatcher $patcherPath) {
+                Write-Host "[CinemaCord] Manteniendo instalación existente de Vencord en $patcherPath."
+            }
+        }
+
+        if (-not (Test-UsablePatcher $patcherPath)) {
             throw "No se pudo preparar $patcherPath para Vencord."
         }
         return $patcherPath
@@ -160,19 +237,26 @@ function Install-Client([ValidateSet("Vencord", "Equicord")][string]$ClientName)
     $destAsar = Join-Path $clientBase $asarName
     New-Item -ItemType Directory -Force -Path $clientBase | Out-Null
 
-    if (Test-Path $srcAsar) {
-        Copy-Item -Path $srcAsar -Destination $destAsar -Force
-        Write-Host "[CinemaCord] $ClientName instalado en $destAsar desde paquete offline."
-    } elseif (-not (Test-Path $destAsar)) {
-        $url = "https://github.com/Equicord/Equicord/releases/latest/download/desktop.asar"
-        Write-Host "[CinemaCord] Descargando $ClientName oficial desde GitHub..."
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $wc = New-Object System.Net.WebClient
-        $wc.Headers.Add("User-Agent", "CinemaCord-Installer/1.0")
-        $wc.DownloadFile($url, $destAsar)
-        Write-Host "[CinemaCord] $ClientName descargado en $destAsar."
-    } else {
-        Write-Host "[CinemaCord] Usando $ClientName existente en $destAsar."
+    $downloadedEq = $false
+    if (-not $SkipClientDownload -or -not (Test-ValidAsarFile $destAsar)) {
+        try {
+            Write-Host "[CinemaCord] Descargando la última versión oficial de Equicord desde GitHub..."
+            $downloadedEq = Download-LatestEquicord $destAsar
+            if ($downloadedEq) {
+                Write-Host "[CinemaCord] Última versión de Equicord instalada en $destAsar."
+            }
+        } catch {
+            Write-Warning "[CinemaCord] No se pudo descargar la última versión de Equicord desde GitHub ($_). Usando copia offline..."
+        }
+    }
+
+    if (-not $downloadedEq) {
+        if (Test-Path $srcAsar) {
+            Copy-Item -Path $srcAsar -Destination $destAsar -Force
+            Write-Host "[CinemaCord] Equicord instalado en $destAsar desde paquete offline de respaldo."
+        } elseif (Test-ValidAsarFile $destAsar) {
+            Write-Host "[CinemaCord] Manteniendo instalación existente de Equicord en $destAsar."
+        }
     }
 
     if (-not (Test-Path $destAsar)) {

@@ -170,6 +170,99 @@ export function stopStremioServiceIfOwned(): { stopped: boolean; } {
     return { stopped: false };
 }
 
+export async function destroyStremioTorrent(infoHash?: string): Promise<void> {
+    const hash = String(infoHash || "").trim().toLowerCase();
+    if (!/^[a-f0-9]{40}$/.test(hash)) return;
+    try {
+        const base = getStremioServerUrl().replace(/\/+$/, "");
+        await fetch(`${base}/${hash}/destroy`, {
+            method: "GET",
+            signal: AbortSignal.timeout(2500)
+        });
+    } catch {
+        // Stremio Service may already be stopped or torrent already removed
+    }
+}
+
+/**
+ * Resets a stalled/deadlocked Stremio torrent engine instance (e.g. when cacheSize=0 circular RAM buffer wedges)
+ * by destroying and immediately re-creating the torrent with trackers so active selections start clean.
+ */
+export async function resetStremioTorrent(sourceUrl: string, trackers?: string[]): Promise<boolean> {
+    const m = sourceUrl.match(/^(https?:\/\/(?:127\.0\.0\.1|localhost):11470)\/([a-f0-9]{40})\/\d+/i);
+    if (!m) return false;
+    const base = m[1].replace(/\/+$/, "");
+    const hash = m[2].toLowerCase();
+    try {
+        await fetch(`${base}/${hash}/destroy`, {
+            method: "GET",
+            signal: AbortSignal.timeout(3000)
+        }).catch(() => {});
+        await new Promise(r => setTimeout(r, 350));
+        const trList = (trackers && trackers.length > 0 ? trackers : DEFAULT_PUBLIC_TRACKERS)
+            .map(t => t.replace(/^tracker:/i, "").trim())
+            .filter(Boolean);
+        await fetch(`${base}/${hash}/create`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                torrent: {
+                    infoHash: hash,
+                    announce: trList.length > 0 ? trList : DEFAULT_PUBLIC_TRACKERS
+                }
+            }),
+            signal: AbortSignal.timeout(4500)
+        }).catch(() => {});
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function getStremioServiceInstallGuide(): Promise<{
+    installed: boolean;
+    running: boolean;
+    platform: string;
+    shellLabel: string;
+    command: string;
+    releasesUrl: string;
+}> {
+    const installed = Boolean(findStremioServiceExecutable());
+    const running = await isStremioServerReachable();
+    const releasesUrl = "https://github.com/Stremio/stremio-service/releases/latest";
+
+    if (process.platform === "win32") {
+        return {
+            installed,
+            running,
+            platform: "Windows",
+            shellLabel: "PowerShell",
+            command: `$u=(irm https://api.github.com/repos/Stremio/stremio-service/releases/latest).assets|?{$_.name -like '*.exe'}|select -First 1 -Expand browser_download_url; iwr $u -OutFile "$env:TEMP\\StremioServiceSetup.exe"; Start-Process "$env:TEMP\\StremioServiceSetup.exe"`,
+            releasesUrl
+        };
+    }
+
+    if (process.platform === "darwin") {
+        return {
+            installed,
+            running,
+            platform: "macOS",
+            shellLabel: "Terminal",
+            command: `URL=$(curl -fsSL https://api.github.com/repos/Stremio/stremio-service/releases/latest | grep -oE 'https://[^"]+\\.dmg' | head -n 1) && curl -fL "$URL" -o /tmp/StremioService.dmg && open /tmp/StremioService.dmg`,
+            releasesUrl
+        };
+    }
+
+    return {
+        installed,
+        running,
+        platform: "Linux",
+        shellLabel: "Terminal",
+        command: `URL=$(curl -fsSL https://api.github.com/repos/Stremio/stremio-service/releases/latest | grep -oE 'https://[^"]+\\.(deb|flatpak)' | head -n 1) && curl -fL "$URL" -o /tmp/stremio-service-pkg && echo "Descargado en /tmp/stremio-service-pkg ($URL)"`,
+        releasesUrl
+    };
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 10_000): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

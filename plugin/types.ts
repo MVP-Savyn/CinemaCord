@@ -152,6 +152,7 @@ export interface CinemaMediaInfo {
     subtitle?: string;
     poster?: string;
     background?: string;
+    logo?: string;
     streamLabel?: string;
     sourceUrl: string;
     videoHash?: string;
@@ -161,6 +162,22 @@ export interface CinemaMediaInfo {
     infoHash?: string;
     fileIdx?: number;
     trackers?: string[];
+}
+
+export interface SyncBarrierState {
+    id: number;
+    targetSec: number;
+    epoch: number;
+    readyCount: number;
+    totalCount: number;
+    resumePaused: boolean;
+}
+
+export interface ViewerProfile {
+    viewerId: string;
+    name: string;
+    avatar?: string;
+    isHost: boolean;
 }
 
 export interface CinemaRoomSnapshot {
@@ -179,8 +196,10 @@ export interface CinemaRoomSnapshot {
     playbackRate: number;
     revision: number;
     viewers: number;
+    viewerList?: ViewerProfile[];
     allowAllControl: boolean;
     p2pEnabled: boolean;
+    syncBarrier?: SyncBarrierState | null;
     serverNowMs: number;
 }
 

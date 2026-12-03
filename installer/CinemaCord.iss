@@ -6,7 +6,7 @@
 
 #define MyAppName "CinemaCord"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.5"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppPublisher "SavinCord"
 #define MyAppURL "https://github.com/MVP-Savyn/CinemaCord"
@@ -70,7 +70,7 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-addon.ps1"" -BundleDir ""{app}\addon-dist"" -ClientsDir ""{app}\clients"" -Mode equicord"; Components: discordpatch\equicord; StatusMsg: "Instalando Equicord + CinemaCord en Discord..."; Flags: runhidden waituntilterminated
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-addon.ps1"" -BundleDir ""{app}\addon-dist"" -ClientsDir ""{app}\clients"" -Mode existing"; Components: discordpatch\existing; StatusMsg: "Añadiendo el plugin CinemaCord sin sustituir tu cliente..."; Flags: runhidden waituntilterminated
 
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-addon.ps1"" -BundleDir ""{app}\addon-dist"" -ClientsDir ""{app}\clients"" -Mode auto -RestartDiscord"; Description: "Reiniciar Discord ahora para activar CinemaCord"; Flags: postinstall runhidden nowait
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-addon.ps1"" -BundleDir ""{app}\addon-dist"" -ClientsDir ""{app}\clients"" -Mode auto -SkipClientDownload -RestartDiscord"; Description: "Reiniciar Discord ahora para activar CinemaCord"; Flags: postinstall runhidden nowait
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-addon.ps1"" -Uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallCinemaCord"

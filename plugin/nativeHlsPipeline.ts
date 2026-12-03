@@ -1,5 +1,7 @@
 import { ChildProcess, execFile, spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -19,8 +21,14 @@ const HLS_SEGMENT_SECONDS = 2;            // 2s fMP4 segments for fast seeks and
 const HLS_RING_BUFFER_SEGMENTS = 0;       // 0 + EVENT playlist: cursor-governed pruning keeps last 120s without breaking timestamps
 const HLS_KEEP_BEHIND_SEC = 120;          // Always keep 2 minutes behind playback cursor for instant -10s/-30s/-60s rewinds
 const HLS_MAX_DISK_BYTES = 350 * 1024 * 1024; // Hard 350 MB disk ceiling in %TEMP% (even on 40 GB / 3h files)
-const HLS_PRUNE_INTERVAL_MS = 4_000;
-const IDLE_PAUSE_STOP_MS = 300_000;       // Auto-stop FFmpeg after 5 min continuous pause (resumes seamlessly on play)
+const HLS_AHEAD_HIGH_SEC = 95;            // Build up to 95s of segments ahead at full speed, then pace via loopback proxy
+const HLS_AHEAD_LOW_SEC = 75;             // Resume full speed once ahead cushion dips below 75s (~20s cadence keeps HLS EVENT playlist fresh)
+const HLS_AHEAD_DISK_HIGH_BYTES = 220 * 1024 * 1024; // Also pace early on ultra-high-bitrate streams to stay well below 350 MB
+const HLS_AHEAD_DISK_LOW_BYTES = 175 * 1024 * 1024;
+const PACED_KEEPALIVE_MS = 6_000;         // Drip 1 chunk every 6s while paced so FFmpeg's 45s rw_timeout never fires
+const HLS_GOVERNOR_TICK_MS = 1_000;       // 1s buffer/pace tick; disk pruning runs every 3rd tick (3s)
+const HLS_STALL_TIMEOUT_MS = 26_000;        // Auto-recover if FFmpeg stays stalled longer than HTTP timeout / torrent piece fetch
+const IDLE_PAUSE_STOP_MS = 300_000;         // Auto-stop FFmpeg after 5 min continuous pause (resumes seamlessly on play)
 
 const BROWSER_SAFE_VIDEO_CODECS = new Set(["h264", "avc1"]);
 const HEVC_VIDEO_CODECS = new Set(["hevc", "h265"]);
@@ -404,6 +412,77 @@ export async function probeMediaSource(sourceUrl: string, signal?: AbortSignal):
  * - Clients download ONLY the audio track they select (0 wasted bandwidth for unused languages).
  * - Segments (4s) are stored in an ephemeral ring buffer directory and served directly from memory/disk cache.
  */
+export function canonicalLanguageName(raw: string, fallbackTitle?: string): string {
+    const candidates = [String(raw || "").trim(), String(fallbackTitle || "").trim()].filter(Boolean);
+    const table: Array<[RegExp, string]> = [
+        [/\b(spa|spn|spl|es|es-[a-z]{2,4}|esp|castellano|espa[nñ]ol|spanish|latino|lat)\b/i, "Español"],
+        [/\b(eng|en|en-[a-z]{2,4}|english|ingl[eé]s)\b/i, "English"],
+        [/\b(cat|ca|catal[aà]n?)\b/i, "Català"],
+        [/\b(ara|ar|arabic|[aá]rabe)\b/i, "العربية"],
+        [/\b(por|pt|pob|pt-br|pt-pt|portugu[eê]s|portuguese)\b/i, "Português"],
+        [/\b(fre|fra|fr|french|franc[eé]s)\b/i, "Français"],
+        [/\b(ger|deu|de|german|alem[aá]n)\b/i, "Deutsch"],
+        [/\b(ita|it|italian|italiano)\b/i, "Italiano"],
+        [/\b(jpn|ja|japanese|japon[eé]s)\b|日本語/i, "日本語"],
+        [/\b(kor|ko|korean|coreano)\b|한국어/i, "한국어"],
+        [/\b(chi|zho|zht|zh|chinese|chino)\b|中文/i, "中文"],
+        [/\b(rus|ru|russian|ruso)\b|Русский/i, "Русский"],
+        [/\b(ces|cze|cs|czech|checo)\b/i, "Čeština"],
+        [/\b(dan|da|danish|dan[eé]s)\b/i, "Dansk"],
+        [/\b(ell|gre|el|greek|griego)\b/i, "Ελληνικά"],
+        [/\b(eus|baq|eu|basque|euskara|vasco)\b/i, "Euskara"],
+        [/\b(fin|fi|finnish|fin[eé]s)\b/i, "Suomi"],
+        [/\b(glg|gl|galician|galego|gallego)\b/i, "Galego"],
+        [/\b(heb|he|hebrew|hebreo)\b/i, "עברית"],
+        [/\b(hun|hu|hungarian|h[uú]ngaro)\b/i, "Magyar"],
+        [/\b(nld|dut|nl|dutch|neerland[eé]s|holand[eé]s)\b/i, "Nederlands"],
+        [/\b(nor|nob|nno|no|nb|norwegian|noruego)\b/i, "Norsk"],
+        [/\b(pol|pl|polish|polaco)\b/i, "Polski"],
+        [/\b(ron|rum|ro|romanian|rumano)\b/i, "Română"],
+        [/\b(swe|sv|swedish|sueco)\b/i, "Svenska"],
+        [/\b(tur|tr|turkish|turco)\b/i, "Türkçe"],
+        [/\b(ukr|uk|ukrainian|ucraniano)\b/i, "Українська"],
+        [/\b(ind|id|indonesian|indonesio)\b/i, "Indonesia"],
+        [/\b(tha|th|thai|tailand[eé]s)\b/i, "ไทย"],
+        [/\b(vie|vi|vietnamese|vietnamita)\b/i, "Tiếng Việt"]
+    ];
+    for (const s of candidates) {
+        for (const [re, name] of table) {
+            if (re.test(s)) return name;
+        }
+    }
+    return candidates[0] || "Otros";
+}
+
+function pickPreferredAudioTrack(tracks: AudioTrackMeta[], priority1: string, priority2: string): AudioTrackMeta | undefined {
+    if (!tracks.length) return undefined;
+    const pickInLang = (targetCanon: string): AudioTrackMeta | undefined => {
+        if (!targetCanon || targetCanon === "none") return undefined;
+        const matches = tracks.filter(t => {
+            const c1 = canonicalLanguageName(t.language, t.languageName);
+            if (c1 === targetCanon) return true;
+            const c2 = canonicalLanguageName(t.label);
+            return c2 === targetCanon;
+        });
+        if (!matches.length) return undefined;
+        return [...matches].sort((a, b) => {
+            const aComm = /\b(commentary|comentarios|audio\s*description|descriptive|audiodescripci[oó]n)\b/i.test(a.label) ? 1 : 0;
+            const bComm = /\b(commentary|comentarios|audio\s*description|descriptive|audiodescripci[oó]n)\b/i.test(b.label) ? 1 : 0;
+            if (aComm !== bComm) return aComm - bComm;
+            if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+            return a.index - b.index;
+        })[0];
+    };
+    const hit1 = pickInLang(priority1);
+    if (hit1) return hit1;
+    if (priority2 !== priority1) {
+        const hit2 = pickInLang(priority2);
+        if (hit2) return hit2;
+    }
+    // Neither Priority 1 nor Priority 2 exists -> pick the first audio track of the file
+    return tracks[0];
+}
+
 export class SharedHlsPipeline {
     private proc: ChildProcess | null = null;
     private activeSpawnAbort: AbortController | null = null;
@@ -418,15 +497,36 @@ export class SharedHlsPipeline {
     private stderrTail: string[] = [];
     private forceCompatH264 = false;
     private selectedAudioIdx = 0;
+    private languagePriorities: [string, string] = ["Español", "English"];
+
+    public setLanguagePriorities(priority1?: string, priority2?: string) {
+        const p1 = String(priority1 || "").trim() || "Español";
+        const p2 = String(priority2 || "").trim() || "English";
+        this.languagePriorities = [p1, p2];
+    }
     private cursorProvider: (() => { cursorSec: number; paused: boolean; }) | null = null;
+    private stallHandler: ((resumeAtSec: number) => void) | null = null;
     private prunedMinSegIdx = 0;
     private minAvailableOffsetSec = 0;
     private suspendedIdlePaused = false;
     private pausedSinceMs = 0;
+    private lastGenEndSec = 0;
+    private lastGenProgressAtMs = 0;
+    private stallRecoverTriggeredForEpoch = -1;
     private pruneTimer: ReturnType<typeof setInterval> | null = null;
+    private paceProxyServer: http.Server | null = null;
+    private paceProxyPort = 0;
+    private paceThrottled = false;
+    private lastDiskBytes = 0;
+    private activeProxyCleanup = new Set<() => void>();
+    private activeProxyControllers = new Set<{ updateThrottle: (throttled: boolean) => void; }>();
 
     public setCursorProvider(provider: () => { cursorSec: number; paused: boolean; }) {
         this.cursorProvider = provider;
+    }
+
+    public setStallHandler(handler: (resumeAtSec: number) => void) {
+        this.stallHandler = handler;
     }
 
     public isCompatForced(): boolean {
@@ -534,14 +634,22 @@ export class SharedHlsPipeline {
         this.sourceUrl = sourceUrl;
         this.meta = meta;
         if (isNewSource) {
-            const defAudio = meta.audioTracks.find(t => t.isDefault) || meta.audioTracks[0];
-            this.selectedAudioIdx = defAudio ? defAudio.index : 0;
+            const [p1, p2] = this.languagePriorities;
+            const preferredAudio = pickPreferredAudioTrack(meta.audioTracks, p1, p2);
+            this.selectedAudioIdx = preferredAudio ? preferredAudio.index : 0;
         }
         this.subtitleVttCache.clear();
 
         const info = await this.spawnEpoch(ffmpeg, sourceUrl, meta, Math.max(0, startOffsetSec), false, signal);
         if (!info) throw new Error("__CINEMACORD_CANCELLED__");
         return info;
+    }
+
+    public abortPendingSpawn() {
+        if (!this.activeSpawnAbort) return;
+        try { this.activeSpawnAbort.abort(); } catch { /* ignore */ }
+        this.activeSpawnAbort = null;
+        this.killProcessOnly();
     }
 
     public async seek(targetSec: number): Promise<HlsSessionInfo | null> {
@@ -672,6 +780,9 @@ export class SharedHlsPipeline {
             }
             throw (lastErr instanceof Error ? lastErr : new Error(String(lastErr || "FFmpeg error")));
         } finally {
+            if (this.activeSpawnAbort === spawnController) {
+                this.activeSpawnAbort = null;
+            }
             if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
         }
     }
@@ -712,13 +823,25 @@ export class SharedHlsPipeline {
             "-avoid_negative_ts", "make_zero"
         ];
 
-        if (/^https?:\/\//i.test(sourceUrl)) {
-            args.push(
-                "-seekable", "1",
-                "-reconnect", "1",
-                "-reconnect_delay_max", "3"
-            );
+        const proxyPort = await this.ensurePaceProxy();
+        if (signal?.aborted || this.epoch !== currentEpoch) {
+            throw new Error("__CINEMACORD_CANCELLED__");
         }
+        const pacedInputUrl = `http://127.0.0.1:${proxyPort}/media/${currentEpoch}`;
+        this.paceThrottled = false;
+
+        // Always route FFmpeg through our demand-paced loopback proxy:
+        // - Unthrottled full speed while building up to 100s ahead of cursor (avoids FFmpeg 8's -readrate bug that sleeps 5-20s on sparse embedded subtitle streams)
+        // - Clean TCP backpressure pacing once >=100s buffered ahead so Stremio cacheSize=0 and %TEMP% disk usage stay lean
+        args.push(
+            "-seekable", "1",
+            "-rw_timeout", "45000000",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_on_http_error", "4xx,5xx",
+            "-reconnect_delay_max", "2"
+        );
 
         let effectiveStartSec = startOffsetSec;
         if (mode === "remux" && startOffsetSec > 0.5) {
@@ -743,19 +866,17 @@ export class SharedHlsPipeline {
             }
         }
 
-        // Media already probed via ffprobe: compact probe + 24s initial burst for instant starts, then 1.5x pacing so disk stays lean
+        // Media already probed via ffprobe: compact probe; pacing is handled cleanly by our loopback proxy (never -readrate)
         args.push(
             "-analyzeduration", isSeek ? "400000" : "800000",
-            "-probesize", isSeek ? "500000" : "1000000",
-            "-readrate", "1.5",
-            "-readrate_initial_burst", mode === "remux" ? "24" : "20"
+            "-probesize", isSeek ? "500000" : "1000000"
         );
 
         if (mode === "transcode-1080p" && useCudaFullHw) {
             args.push("-hwaccel", "cuda", "-hwaccel_output_format", "cuda");
         }
 
-        args.push("-i", sourceUrl);
+        args.push("-i", pacedInputUrl);
 
         // Map 1 shared video stream + prioritized audio streams
         args.push("-map", "0:v:0");
@@ -850,6 +971,7 @@ export class SharedHlsPipeline {
             "-muxdelay", "0",
             "-muxpreload", "0",
             "-max_delay", "250000",
+            "-max_interleave_delta", "500000",
             "-f", "hls",
             "-hls_playlist_type", "event",
             "-hls_time", String(HLS_SEGMENT_SECONDS),
@@ -863,11 +985,36 @@ export class SharedHlsPipeline {
             streamPlaylistPattern
         );
 
+        // Live side-tap embedded text subtitles into workDir/sub_<idx>.vtt using the ALREADY open stream
+        // (0 extra torrent/HTTP requests, 0 bandwidth overhead, instant embedded subs even on 4 GB MKV torrents!)
+        const embeddedSubTracks = meta.subtitleTracks
+            .filter(st => st.origin === "embedded" && typeof st.index === "number")
+            .slice(0, 20);
+        for (const st of embeddedSubTracks) {
+            args.push(
+                "-map", `0:s:${st.index}?`,
+                "-vn", "-an",
+                "-c:s", "webvtt",
+                "-flush_packets", "1",
+                "-f", "webvtt",
+                path.join(workDir, `sub_${st.index}.vtt`)
+            );
+        }
+
         const proc = spawn(ffmpeg, args, {
             stdio: ["ignore", "ignore", "pipe"],
             windowsHide: true
         });
         this.proc = proc;
+
+        proc.on("error", err => {
+            if (this.proc === proc) {
+                this.proc = null;
+                if (this.sessionInfo && !this.sessionInfo.ready) {
+                    this.sessionInfo.error = `No se pudo iniciar FFmpeg: ${err.message}`;
+                }
+            }
+        });
 
         const onAbort = () => {
             this.killProcessOnly();
@@ -914,12 +1061,20 @@ export class SharedHlsPipeline {
         });
 
         try {
-            // Require 2 completed segments (~4s) so tablet/remote clients never stall at the end of seg_00000 right after a seek
-            await this.waitForFirstSegment(workDir, masterPath, currentEpoch, 18_000, 2, signal);
+            // On seek, require 3 completed segments (~6s) so playback starts with a solid buffer cushion while Stremio fetches pieces
+            const minSegs = startOffsetSec > 0.5 ? 3 : 2;
+            const waitTimeoutMs = startOffsetSec > 0.5 ? 24_000 : 20_000;
+            await this.waitForFirstSegment(workDir, masterPath, currentEpoch, waitTimeoutMs, minSegs, signal);
             if (this.epoch === currentEpoch && this.sessionInfo && !signal?.aborted) {
                 this.sessionInfo.ready = true;
             }
             return this.getSessionInfo()!;
+        } catch (err) {
+            // Crucial: never leave a timed-out FFmpeg alive holding TCP connections / Stremio selections open!
+            if (this.epoch === currentEpoch) {
+                this.killProcessOnly();
+            }
+            throw err;
         } finally {
             if (signal) signal.removeEventListener("abort", onAbort);
         }
@@ -979,28 +1134,90 @@ export class SharedHlsPipeline {
         return null;
     }
 
+    private shiftWebVttTimestamps(rawVtt: string, offsetSec: number): string {
+        if (!Number.isFinite(offsetSec) || offsetSec <= 0.05) return rawVtt;
+        const parseTs = (ts: string): number => {
+            const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/);
+            if (!m) return NaN;
+            const h = m[1] ? Number(m[1]) : 0;
+            const min = Number(m[2]);
+            const sec = Number(m[3]);
+            const ms = Number(m[4].padEnd(3, "0"));
+            return h * 3600 + min * 60 + sec + ms / 1000;
+        };
+        const fmtTs = (total: number): string => {
+            const clamped = Math.max(0, total);
+            const h = Math.floor(clamped / 3600);
+            const m = Math.floor((clamped % 3600) / 60);
+            const s = Math.floor(clamped % 60);
+            const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
+            const carryS = ms >= 1000 ? 1 : 0;
+            const finalMs = ms % 1000;
+            const totalS = Math.floor(clamped) + carryS;
+            const fh = Math.floor(totalS / 3600);
+            const fm = Math.floor((totalS % 3600) / 60);
+            const fs = totalS % 60;
+            return `${String(fh).padStart(2, "0")}:${String(fm).padStart(2, "0")}:${String(fs).padStart(2, "0")}.${String(finalMs).padStart(3, "0")}`;
+        };
+        return rawVtt.replace(
+            /((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(\s*-->\s*)((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})/g,
+            (full, startStr, arrow, endStr) => {
+                const s = parseTs(startStr);
+                const e = parseTs(endStr);
+                if (!Number.isFinite(s) || !Number.isFinite(e)) return full;
+                return `${fmtTs(s + offsetSec)}${arrow}${fmtTs(e + offsetSec)}`;
+            }
+        );
+    }
+
     public async extractEmbeddedSubtitleVtt(subIndex: number): Promise<Buffer> {
         const cached = this.subtitleVttCache.get(subIndex);
         if (cached) return cached;
         if (!this.sourceUrl) throw new Error("No hay fuente activa.");
+
+        const isRemoteHttp = /^https?:\/\//i.test(this.sourceUrl);
+        // Prefer live side-tapped VTT generated by our active HLS FFmpeg process (0 extra torrent bandwidth, instant!)
+        if (this.workDir) {
+            const liveSubPath = path.join(this.workDir, `sub_${subIndex}.vtt`);
+            if (isRemoteHttp) {
+                for (let wait = 0; wait < 12; wait++) {
+                    if (fs.existsSync(liveSubPath)) {
+                        try {
+                            const raw = fs.readFileSync(liveSubPath, "utf8");
+                            if (raw.includes("WEBVTT")) {
+                                const offset = Number(this.sessionInfo?.startOffsetSec || 0);
+                                const shifted = this.shiftWebVttTimestamps(raw, offset);
+                                return Buffer.from(shifted, "utf8");
+                            }
+                        } catch { /* retry */ }
+                    }
+                    await new Promise(r => setTimeout(r, 120));
+                }
+                // Even if no dialogue cue has appeared yet in the first few seconds, return valid empty VTT
+                // so the player keeps polling live cues without spawning a bandwidth-stealing second torrent reader!
+                return Buffer.from("WEBVTT\n\n", "utf8");
+            }
+        }
+
         const ffmpeg = await findMediaBinary("ffmpeg");
         if (!ffmpeg) throw new Error("ffmpeg no encontrado.");
 
-        // Cancel any previous in-flight embedded subtitle extraction so torrent bandwidth isn't saturated
+        // Cancel any previous in-flight embedded subtitle extraction
         for (const prev of this.activeSubProcs) {
             try { prev.kill("SIGKILL"); } catch { /* ignore */ }
         }
         this.activeSubProcs.clear();
 
         const buf = await new Promise<Buffer>((resolve, reject) => {
-            const proc = spawn(ffmpeg, [
+            const args = [
                 "-hide_banner", "-loglevel", "error",
                 "-i", this.sourceUrl!,
                 "-vn", "-an",
                 "-map", `0:s:${subIndex}`,
                 "-f", "webvtt",
                 "pipe:1"
-            ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+            ];
+            const proc = spawn(ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
             this.activeSubProcs.add(proc);
 
             let settled = false;
@@ -1008,15 +1225,20 @@ export class SharedHlsPipeline {
                 clearTimeout(timer);
                 this.activeSubProcs.delete(proc);
             };
+            const chunks: Buffer[] = [];
             const timer = setTimeout(() => {
                 if (settled) return;
                 settled = true;
                 cleanup();
                 try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-                reject(new Error(`Timeout extrayendo subtítulo embebido #${subIndex}`));
-            }, 30_000);
+                // Return partial extracted cues instead of failing completely on long streams
+                if (chunks.length > 0) {
+                    resolve(Buffer.concat(chunks));
+                } else {
+                    reject(new Error(`Timeout extrayendo subtítulo embebido #${subIndex}`));
+                }
+            }, 25_000);
 
-            const chunks: Buffer[] = [];
             proc.stdout.on("data", (c: Buffer) => chunks.push(c));
             proc.on("error", err => {
                 if (settled) return;
@@ -1028,7 +1250,7 @@ export class SharedHlsPipeline {
                 if (settled) return;
                 settled = true;
                 cleanup();
-                if (code === 0 && chunks.length > 0) {
+                if ((code === 0 || chunks.length > 0) && chunks.length > 0) {
                     resolve(Buffer.concat(chunks));
                 } else {
                     reject(new Error(`No se pudo extraer el subtítulo #${subIndex}`));
@@ -1036,8 +1258,379 @@ export class SharedHlsPipeline {
             });
         });
 
-        this.subtitleVttCache.set(subIndex, buf);
+        if (!isRemoteHttp) {
+            this.subtitleVttCache.set(subIndex, buf);
+        }
         return buf;
+    }
+
+    private async ensurePaceProxy(): Promise<number> {
+        if (this.paceProxyServer && this.paceProxyPort > 0) {
+            return this.paceProxyPort;
+        }
+        return new Promise<number>((resolve, reject) => {
+            const server = http.createServer((req, res) => {
+                this.handlePaceProxyRequest(req, res);
+            });
+            server.on("error", err => {
+                if (this.paceProxyServer === server) {
+                    this.paceProxyServer = null;
+                    this.paceProxyPort = 0;
+                }
+                reject(err);
+            });
+            server.listen(0, "127.0.0.1", () => {
+                const addr = server.address();
+                if (!addr || typeof addr === "string") {
+                    try { server.close(); } catch { /* ignore */ }
+                    reject(new Error("No se pudo iniciar el proxy local de media."));
+                    return;
+                }
+                this.paceProxyServer = server;
+                this.paceProxyPort = addr.port;
+                resolve(addr.port);
+            });
+        });
+    }
+
+    private closePaceProxy() {
+        this.abortActiveProxyStreams();
+        if (this.paceProxyServer) {
+            try { this.paceProxyServer.close(); } catch { /* ignore */ }
+            this.paceProxyServer = null;
+            this.paceProxyPort = 0;
+        }
+    }
+
+    private abortActiveProxyStreams() {
+        this.paceThrottled = false;
+        this.activeProxyControllers.clear();
+        const cleanups = Array.from(this.activeProxyCleanup);
+        this.activeProxyCleanup.clear();
+        for (const fn of cleanups) {
+            try { fn(); } catch { /* ignore */ }
+        }
+    }
+
+    private setPaceThrottled(nextThrottled: boolean) {
+        if (this.paceThrottled === nextThrottled) return;
+        this.paceThrottled = nextThrottled;
+        for (const ctrl of this.activeProxyControllers) {
+            try { ctrl.updateThrottle(nextThrottled); } catch { /* ignore */ }
+        }
+    }
+
+    private isSmallProbeRangeHeader(rangeHeader?: string): boolean {
+        if (!rangeHeader) return false;
+        const m = rangeHeader.match(/bytes=(\d+)-(\d+)/i);
+        if (!m) return false;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        return Number.isFinite(start) && Number.isFinite(end) && end >= start && (end - start + 1) <= 4 * 1024 * 1024;
+    }
+
+    private handlePaceProxyRequest(req: http.IncomingMessage, res: http.ServerResponse) {
+        const reqPath = (req.url || "").split("?")[0];
+        const expectedPath = `/media/${this.epoch}`;
+        const src = this.sourceUrl;
+        if (reqPath !== expectedPath || !src) {
+            res.statusCode = 404;
+            res.end();
+            return;
+        }
+        const method = (req.method || "GET").toUpperCase();
+        if (method !== "GET" && method !== "HEAD") {
+            res.statusCode = 405;
+            res.end();
+            return;
+        }
+        const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : undefined;
+        const isSmallProbe = this.isSmallProbeRangeHeader(rangeHeader);
+
+        if (/^https?:\/\//i.test(src)) {
+            this.forwardHttpToPaceProxy(src, method, rangeHeader, isSmallProbe, req, res, 0);
+        } else {
+            this.serveLocalFileToPaceProxy(src, method, rangeHeader, isSmallProbe, req, res);
+        }
+    }
+
+    private pipeWithPacing(
+        srcStream: NodeJS.ReadableStream & { pause?: () => void; resume?: () => void; destroy?: () => void; },
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        isSmallProbe: boolean,
+        extraCleanup?: () => void
+    ) {
+        let finished = false;
+        let pausedByBackpressure = false;
+        let pausedByThrottle = false;
+        let allowOneKeepaliveChunk = false;
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+        const syncPause = () => {
+            if (finished) return;
+            const shouldPause = pausedByBackpressure || (pausedByThrottle && !allowOneKeepaliveChunk);
+            try {
+                if (shouldPause) srcStream.pause?.();
+                else srcStream.resume?.();
+            } catch { /* ignore */ }
+        };
+
+        const controller = {
+            updateThrottle: (throttled: boolean) => {
+                if (finished) return;
+                const effective = Boolean(throttled && !isSmallProbe && this.sessionInfo?.ready);
+                pausedByThrottle = effective;
+                if (effective) {
+                    if (!keepaliveTimer) {
+                        keepaliveTimer = setInterval(() => {
+                            if (finished || !pausedByThrottle) return;
+                            allowOneKeepaliveChunk = true;
+                            syncPause();
+                        }, PACED_KEEPALIVE_MS);
+                    }
+                } else {
+                    if (keepaliveTimer) {
+                        clearInterval(keepaliveTimer);
+                        keepaliveTimer = null;
+                    }
+                    allowOneKeepaliveChunk = false;
+                }
+                syncPause();
+            }
+        };
+
+        const cleanup = () => {
+            if (finished) return;
+            finished = true;
+            if (keepaliveTimer) {
+                clearInterval(keepaliveTimer);
+                keepaliveTimer = null;
+            }
+            this.activeProxyControllers.delete(controller);
+            this.activeProxyCleanup.delete(cleanup);
+            try { srcStream.destroy?.(); } catch { /* ignore */ }
+            try { extraCleanup?.(); } catch { /* ignore */ }
+            if (!res.writableEnded) {
+                try { res.destroy(); } catch { /* ignore */ }
+            }
+        };
+
+        this.activeProxyControllers.add(controller);
+        this.activeProxyCleanup.add(cleanup);
+
+        res.on("drain", () => {
+            if (finished) return;
+            pausedByBackpressure = false;
+            syncPause();
+        });
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+        req.on("aborted", cleanup);
+
+        srcStream.on("data", (chunk: Buffer) => {
+            if (finished) return;
+            if (allowOneKeepaliveChunk) {
+                allowOneKeepaliveChunk = false;
+            }
+            let ok = true;
+            try {
+                ok = res.write(chunk);
+            } catch {
+                cleanup();
+                return;
+            }
+            if (!ok) {
+                pausedByBackpressure = true;
+            }
+            if (pausedByBackpressure || pausedByThrottle) {
+                syncPause();
+            }
+        });
+        srcStream.on("end", () => {
+            if (finished) return;
+            finished = true;
+            if (keepaliveTimer) {
+                clearInterval(keepaliveTimer);
+                keepaliveTimer = null;
+            }
+            this.activeProxyControllers.delete(controller);
+            this.activeProxyCleanup.delete(cleanup);
+            try { res.end(); } catch { /* ignore */ }
+        });
+        srcStream.on("error", cleanup);
+
+        controller.updateThrottle(this.paceThrottled);
+    }
+
+    private forwardHttpToPaceProxy(
+        targetUrl: string,
+        method: string,
+        rangeHeader: string | undefined,
+        isSmallProbe: boolean,
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        redirects: number
+    ) {
+        let parsed: URL;
+        try {
+            parsed = new URL(targetUrl);
+        } catch {
+            res.statusCode = 400;
+            res.end();
+            return;
+        }
+        const transport = parsed.protocol === "https:" ? https : http;
+        const headers: Record<string, string> = {
+            "user-agent": "CinemaCord/1.0",
+            connection: "close"
+        };
+        if (rangeHeader) headers.range = rangeHeader;
+
+        let settled = false;
+        const upstreamReq = transport.request(parsed, { method, headers }, upstreamRes => {
+            if (settled) {
+                try { upstreamRes.destroy(); } catch { /* ignore */ }
+                return;
+            }
+            const status = upstreamRes.statusCode || 502;
+            const loc = upstreamRes.headers.location;
+            if (loc && status >= 300 && status < 400 && redirects < 5) {
+                settled = true;
+                this.activeProxyCleanup.delete(abortPreResponse);
+                try { upstreamRes.destroy(); } catch { /* ignore */ }
+                try {
+                    const nextUrl = new URL(loc, targetUrl).toString();
+                    this.forwardHttpToPaceProxy(nextUrl, method, rangeHeader, isSmallProbe, req, res, redirects + 1);
+                } catch {
+                    res.statusCode = 502;
+                    res.end();
+                }
+                return;
+            }
+
+            settled = true;
+            this.activeProxyCleanup.delete(abortPreResponse);
+            try { upstreamReq.setTimeout(0); } catch { /* ignore */ }
+
+            const copyHeaders = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"];
+            res.statusCode = status;
+            for (const h of copyHeaders) {
+                const v = upstreamRes.headers[h];
+                if (v !== undefined) res.setHeader(h, v);
+            }
+            if (!res.hasHeader("accept-ranges")) {
+                res.setHeader("accept-ranges", "bytes");
+            }
+            if (method === "HEAD") {
+                try { upstreamRes.destroy(); } catch { /* ignore */ }
+                res.end();
+                return;
+            }
+            this.pipeWithPacing(upstreamRes, req, res, isSmallProbe, () => {
+                try { upstreamReq.destroy(); } catch { /* ignore */ }
+            });
+        });
+
+        const abortPreResponse = () => {
+            if (settled) return;
+            settled = true;
+            this.activeProxyCleanup.delete(abortPreResponse);
+            try { upstreamReq.setTimeout(0); } catch { /* ignore */ }
+            try { upstreamReq.destroy(); } catch { /* ignore */ }
+            if (!res.writableEnded) {
+                try { res.destroy(); } catch { /* ignore */ }
+            }
+        };
+
+        this.activeProxyCleanup.add(abortPreResponse);
+        res.on("close", abortPreResponse);
+        res.on("error", abortPreResponse);
+        req.on("aborted", abortPreResponse);
+        upstreamReq.setTimeout(30_000, () => {
+            if (!settled) {
+                abortPreResponse();
+            }
+        });
+        upstreamReq.on("error", () => {
+            if (settled) return;
+            settled = true;
+            this.activeProxyCleanup.delete(abortPreResponse);
+            try { upstreamReq.setTimeout(0); } catch { /* ignore */ }
+            if (!res.headersSent) {
+                res.statusCode = 502;
+                res.end();
+            } else if (!res.writableEnded) {
+                try { res.destroy(); } catch { /* ignore */ }
+            }
+        });
+        upstreamReq.end();
+    }
+
+    private serveLocalFileToPaceProxy(
+        filePath: string,
+        method: string,
+        rangeHeader: string | undefined,
+        isSmallProbe: boolean,
+        req: http.IncomingMessage,
+        res: http.ServerResponse
+    ) {
+        let fileSize = 0;
+        try {
+            const st = fs.statSync(filePath);
+            if (!st.isFile()) {
+                res.statusCode = 404;
+                res.end();
+                return;
+            }
+            fileSize = st.size;
+        } catch {
+            res.statusCode = 404;
+            res.end();
+            return;
+        }
+
+        let start = 0;
+        let end = Math.max(0, fileSize - 1);
+        let statusCode = 200;
+
+        if (rangeHeader && fileSize > 0) {
+            const m = rangeHeader.match(/bytes=(\d*)-(\d*)/i);
+            if (m) {
+                const rawStart = m[1];
+                const rawEnd = m[2];
+                if (rawStart === "" && rawEnd !== "") {
+                    const suffix = Number(rawEnd);
+                    start = Math.max(0, fileSize - suffix);
+                    end = fileSize - 1;
+                } else {
+                    start = Number(rawStart);
+                    end = rawEnd !== "" ? Math.min(fileSize - 1, Number(rawEnd)) : fileSize - 1;
+                }
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || end < start) {
+                    res.statusCode = 416;
+                    res.setHeader("Content-Range", `bytes */${fileSize}`);
+                    res.end();
+                    return;
+                }
+                statusCode = 206;
+            }
+        }
+
+        const chunkLen = fileSize === 0 ? 0 : (end - start + 1);
+        res.statusCode = statusCode;
+        res.setHeader("Accept-Ranges", "bytes");
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", String(chunkLen));
+        if (statusCode === 206) {
+            res.setHeader("Content-Range", `bytes ${start}-${end}/${fileSize}`);
+        }
+        if (method === "HEAD" || chunkLen === 0) {
+            res.end();
+            return;
+        }
+        const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 });
+        this.pipeWithPacing(stream, req, res, isSmallProbe);
     }
 
     private stopDiskGovernor() {
@@ -1049,19 +1642,52 @@ export class SharedHlsPipeline {
 
     private startDiskGovernor(workDir: string, expectedEpoch: number, startOffsetSec: number) {
         this.stopDiskGovernor();
+        this.lastGenEndSec = startOffsetSec;
+        this.lastGenProgressAtMs = Date.now();
+        this.lastDiskBytes = 0;
+        let tickCount = 0;
         this.pruneTimer = setInterval(() => {
             if (this.epoch !== expectedEpoch || this.workDir !== workDir) {
                 this.stopDiskGovernor();
                 return;
             }
+            tickCount += 1;
             const state = this.cursorProvider ? this.cursorProvider() : { cursorSec: startOffsetSec, paused: false };
             const cursorSec = Math.max(startOffsetSec, state.cursorSec);
+            const genEnd = this.getGeneratedEndSec();
+            const ended = this.hasPlaylistEnded();
+            const aheadSec = genEnd - cursorSec;
+
+            if (genEnd > this.lastGenEndSec + 0.5) {
+                this.lastGenEndSec = genEnd;
+                this.lastGenProgressAtMs = Date.now();
+            } else if (aheadSec >= 35) {
+                // While intentionally buffered/paced well ahead of cursor, never let stall clock age falsely
+                this.lastGenProgressAtMs = Date.now();
+            }
+
+            // Adaptive loopback pacing with hysteresis (replaces FFmpeg's broken -readrate with embedded subtitles):
+            // 100% unthrottled until >=100s ahead (or >=220 MB temp disk), then pace until <75s ahead (<175 MB disk)
+            if (!this.sessionInfo?.ready || ended) {
+                this.setPaceThrottled(false);
+            } else if (this.paceThrottled) {
+                const belowTimeLow = aheadSec < HLS_AHEAD_LOW_SEC;
+                const belowDiskLow = this.lastDiskBytes < HLS_AHEAD_DISK_LOW_BYTES || aheadSec < 25;
+                if (belowTimeLow && belowDiskLow) {
+                    this.setPaceThrottled(false);
+                }
+            } else {
+                const aboveTimeHigh = aheadSec >= HLS_AHEAD_HIGH_SEC;
+                const aboveDiskHigh = this.lastDiskBytes >= HLS_AHEAD_DISK_HIGH_BYTES && aheadSec >= 35;
+                if (aboveTimeHigh || aboveDiskHigh) {
+                    this.setPaceThrottled(true);
+                }
+            }
 
             // Auto-suspend FFmpeg on long AFK pauses (>5 min) once >=20s ahead is buffered -> 0 CPU / 0 disk churn
             if (state.paused) {
                 if (!this.pausedSinceMs) this.pausedSinceMs = Date.now();
                 if (this.proc && Date.now() - this.pausedSinceMs >= IDLE_PAUSE_STOP_MS) {
-                    const genEnd = this.getGeneratedEndSec();
                     if (genEnd >= cursorSec + 20) {
                         this.suspendedIdlePaused = true;
                         this.killProcessOnly();
@@ -1069,17 +1695,64 @@ export class SharedHlsPipeline {
                 }
             } else {
                 this.pausedSinceMs = 0;
+
+                // Self-healing FFmpeg stall detector: if Stremio's HTTP socket hung or FFmpeg exited early before EOF
+                // and playback is running out of buffered segments, automatically re-anchor FFmpeg at current cursor!
+                const stalledMs = Date.now() - this.lastGenProgressAtMs;
+                const dur = Number(this.meta?.duration || 0);
+                const nearMovieEnd = dur > 0 && genEnd >= dur - 6;
+                const isHungOrDiedEarly = (!this.proc && aheadSec < 22) || (stalledMs >= HLS_STALL_TIMEOUT_MS && aheadSec < 12);
+                const canRecoverStall = Boolean(
+                    (this.sessionInfo?.ready || (!this.proc && stalledMs >= 10_000)) &&
+                    !ended &&
+                    !nearMovieEnd &&
+                    !this.suspendedIdlePaused &&
+                    isHungOrDiedEarly &&
+                    this.stallRecoverTriggeredForEpoch !== expectedEpoch &&
+                    this.stallHandler
+                );
+                if (canRecoverStall && this.stallHandler) {
+                    this.stallRecoverTriggeredForEpoch = expectedEpoch;
+                    const resumeAt = Math.max(startOffsetSec, Math.min(cursorSec, genEnd) - 1);
+                    this.stallHandler(resumeAt);
+                    return;
+                }
             }
 
-            this.pruneOldSegments(workDir, startOffsetSec, cursorSec);
-        }, HLS_PRUNE_INTERVAL_MS);
+            if (tickCount % 3 === 0) {
+                this.pruneOldSegments(workDir, startOffsetSec, cursorSec, genEnd);
+            }
+        }, HLS_GOVERNOR_TICK_MS);
     }
 
-    private pruneOldSegments(workDir: string, startOffsetSec: number, cursorSec: number) {
+    private pruneOldSegments(workDir: string, startOffsetSec: number, cursorSec: number, genEndSec: number) {
         try {
             const videoDir = path.join(workDir, "video");
             const playlistPath = path.join(videoDir, "index.m3u8");
             if (!fs.existsSync(playlistPath)) return;
+
+            // Compute total temp bytes across video & audio variant subdirs (also feeds loopback pace governor)
+            const subDirs = fs.readdirSync(workDir, { withFileTypes: true })
+                .filter(d => d.isDirectory())
+                .map(d => path.join(workDir, d.name));
+            const fileSizes = new Map<string, number>();
+            let totalBytes = 0;
+            for (const sd of subDirs) {
+                for (const fn of fs.readdirSync(sd)) {
+                    if (!fn.endsWith(".m4s")) continue;
+                    const fp = path.join(sd, fn);
+                    try {
+                        const sz = fs.statSync(fp).size;
+                        totalBytes += sz;
+                        fileSizes.set(`${sd}::${fn}`, sz);
+                    } catch { /* ignore */ }
+                }
+            }
+            this.lastDiskBytes = totalBytes;
+
+            // Never prune while playback has caught up to generated segments OR while total temp disk is comfortably under budget
+            // (avoids 404s on EVENT playlist seg_00000..seg_000N during rewinds/reloads while still enforcing the 350 MB ceiling on 4K/40GB movies)
+            if (genEndSec <= cursorSec + 12 || totalBytes < Math.round(HLS_MAX_DISK_BYTES * 0.72)) return;
 
             const playlistTxt = fs.readFileSync(playlistPath, "utf8");
             const entries: Array<{ idx: number; file: string; startSec: number; endSec: number; }> = [];
@@ -1105,31 +1778,16 @@ export class SharedHlsPipeline {
                     pendingDur = HLS_SEGMENT_SECONDS;
                 }
             }
-            if (entries.length < 16) return;
-
-            // Compute total temp bytes across video & audio variant subdirs
-            const subDirs = fs.readdirSync(workDir, { withFileTypes: true })
-                .filter(d => d.isDirectory())
-                .map(d => path.join(workDir, d.name));
-            const fileSizes = new Map<string, number>();
-            let totalBytes = 0;
-            for (const sd of subDirs) {
-                for (const fn of fs.readdirSync(sd)) {
-                    if (!fn.endsWith(".m4s")) continue;
-                    const fp = path.join(sd, fn);
-                    try {
-                        const sz = fs.statSync(fp).size;
-                        totalBytes += sz;
-                        fileSizes.set(`${sd}::${fn}`, sz);
-                    } catch { /* ignore */ }
-                }
-            }
+            if (entries.length < 18) return;
 
             const keepBehindCutoff = cursorSec - HLS_KEEP_BEHIND_SEC;
             const emergencyCutoff = Math.max(startOffsetSec, cursorSec - 16);
             const targetCapBytes = Math.round(HLS_MAX_DISK_BYTES * 0.85);
+            // Always preserve at least the latest 14 generated segments on disk
+            const safePrunableCount = Math.max(0, entries.length - 14);
 
-            for (const ent of entries) {
+            for (let ei = 0; ei < safePrunableCount; ei++) {
+                const ent = entries[ei];
                 if (ent.idx < this.prunedMinSegIdx) continue;
                 const behindWindow = ent.endSec < keepBehindCutoff;
                 const overDiskBudget = totalBytes > HLS_MAX_DISK_BYTES && ent.endSec < emergencyCutoff;
@@ -1154,11 +1812,13 @@ export class SharedHlsPipeline {
                     this.minAvailableOffsetSec = Math.max(this.minAvailableOffsetSec, ent.endSec);
                 }
             }
+            this.lastDiskBytes = totalBytes;
         } catch { /* ignore transient playlist races */ }
     }
 
     private killProcessOnly() {
         this.stopDiskGovernor();
+        this.abortActiveProxyStreams();
         if (this.proc) {
             try { this.proc.kill("SIGKILL"); } catch { /* ignore */ }
             this.proc = null;
@@ -1169,23 +1829,48 @@ export class SharedHlsPipeline {
         this.activeSubProcs.clear();
     }
 
+    private retiredWorkDirs = new Set<string>();
+
+    private removeWorkDirWithRetry(dir: string) {
+        this.retiredWorkDirs.add(dir);
+        fs.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }, err => {
+            if (!err || !fs.existsSync(dir)) {
+                this.retiredWorkDirs.delete(dir);
+                return;
+            }
+            // Final delayed retry after Windows releases any lingering FFmpeg/HTTP file handles
+            setTimeout(() => {
+                fs.rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 300 }, () => {
+                    if (!fs.existsSync(dir)) {
+                        this.retiredWorkDirs.delete(dir);
+                    }
+                });
+            }, 1500);
+        });
+    }
+
     private cleanupWorkDir() {
         if (this.workDir) {
             const dir = this.workDir;
             this.workDir = null;
-            try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+            this.removeWorkDirWithRetry(dir);
         }
     }
 
     public stop() {
         this.killProcessOnly();
+        this.closePaceProxy();
         this.cleanupWorkDir();
+        for (const dir of Array.from(this.retiredWorkDirs)) {
+            this.removeWorkDirWithRetry(dir);
+        }
         this.sessionInfo = null;
         this.sourceUrl = null;
         this.meta = null;
         this.forceCompatH264 = false;
         this.prunedMinSegIdx = 0;
         this.minAvailableOffsetSec = 0;
+        this.lastDiskBytes = 0;
         this.suspendedIdlePaused = false;
         this.pausedSinceMs = 0;
         this.subtitleVttCache.clear();

@@ -1,7 +1,7 @@
 /* CinemaCord Styles (Pure Discord Voice Call Activity Tile & Chat Pill) */
 .cc-grid-host {
     display: grid !important;
-    grid-template-columns: minmax(180px, 1fr) minmax(300px, 1.85fr) !important;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.75fr) !important;
     grid-template-rows: repeat(var(--cc-rows, 1), minmax(0, 1fr)) !important;
     gap: 12px !important;
     padding: 12px !important;
@@ -31,6 +31,7 @@
     box-sizing: border-box !important;
     align-self: center !important;
     justify-self: center !important;
+    overflow: hidden !important;
 }
 
 .cc-grid-host[data-cc-peers="1"] > [data-cc-peer-slot="1"] {
@@ -48,6 +49,7 @@
     max-height: 100% !important;
 }
 
+.cc-grid-host > #cc-grid-spacer,
 .cc-grid-host > #cc-activity-tile {
     grid-column: 2 !important;
     grid-row: 1 / -1 !important;
@@ -57,9 +59,45 @@
     min-height: 0 !important;
     max-width: 100% !important;
     max-height: 100% !important;
-    aspect-ratio: 16 / 9 !important;
+    aspect-ratio: var(--cc-video-ar, 16 / 9) !important;
     align-self: center !important;
     justify-self: center !important;
+}
+
+/* Portrait / narrow Discord call view: stack CinemaCord cleanly above peer rows so nothing ever overlaps */
+.cc-grid-host.cc-grid-stacked,
+.cc-grid-host.cc-grid-stacked[data-cc-peers="1"] {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: auto repeat(var(--cc-rows, 1), minmax(0, 1fr)) !important;
+    align-content: center !important;
+    gap: 10px !important;
+    padding: 10px !important;
+}
+
+.cc-grid-host.cc-grid-stacked > #cc-grid-spacer,
+.cc-grid-host.cc-grid-stacked > #cc-activity-tile {
+    grid-column: 1 !important;
+    grid-row: 1 !important;
+    width: 100% !important;
+    height: auto !important;
+    max-width: 100% !important;
+    max-height: var(--cc-spacer-max-h, 52vh) !important;
+    aspect-ratio: var(--cc-video-ar, 16 / 9) !important;
+}
+
+.cc-grid-host.cc-grid-stacked > [data-cc-peer-slot="1"] {
+    grid-column: 1 !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-height: 100% !important;
+    aspect-ratio: auto !important;
+    overflow: hidden !important;
+}
+
+.cc-grid-spacer {
+    pointer-events: none !important;
+    background: transparent !important;
+    visibility: hidden !important;
 }
 
 .cc-activity-tile {
@@ -89,29 +127,146 @@
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.78);
 }
 
+.cc-grid-host.cc-focused {
+    display: grid !important;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)) !important;
+    grid-template-rows: minmax(0, 1fr) minmax(96px, 128px) !important;
+    gap: 10px !important;
+    padding: 10px 12px 12px !important;
+    align-items: center !important;
+    justify-items: center !important;
+}
+
+.cc-grid-host.cc-focused > #cc-grid-spacer,
+.cc-grid-host.cc-focused > #cc-activity-tile {
+    grid-column: 1 / -1 !important;
+    grid-row: 1 !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: 100% !important;
+    max-height: 100% !important;
+    aspect-ratio: var(--cc-video-ar, 16 / 9) !important;
+    align-self: center !important;
+    justify-self: center !important;
+}
+
+.cc-grid-host.cc-focused > [data-cc-peer-slot="1"] {
+    grid-column: auto !important;
+    grid-row: 2 !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: 220px !important;
+    max-height: 120px !important;
+}
+
+.cc-activity-tile.cc-anchored {
+    position: fixed !important;
+    z-index: 45 !important;
+    flex: none !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    max-width: none !important;
+    max-height: none !important;
+    aspect-ratio: auto !important;
+    margin: 0 !important;
+    background: #000000 !important;
+    box-shadow: none !important;
+}
+
 .cc-activity-tile.maximized {
     position: fixed !important;
-    z-index: 9850 !important;
-    border-radius: 10px;
+    z-index: 95 !important;
+    border-radius: 12px;
     flex: none !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
     aspect-ratio: auto !important;
     max-width: none !important;
     max-height: none !important;
-    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.88);
+    background: #000000 !important;
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.1);
 }
 
 .cc-activity-tile.pip-mode {
     position: fixed !important;
     z-index: 9800 !important;
-    border-radius: 12px;
-    border: 1.5px solid rgba(157, 130, 255, 0.56);
+    border-radius: 10px;
+    border: none !important;
+    background: #000000 !important;
     flex: none !important;
     aspect-ratio: auto !important;
     min-width: 240px !important;
-    min-height: 135px !important;
+    min-height: 110px !important;
     max-width: none !important;
     max-height: none !important;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.86), 0 0 26px rgba(109, 74, 255, 0.28);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.74) !important;
+}
+
+.cc-pip-handle {
+    display: none;
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    z-index: 45;
+    pointer-events: auto;
+    user-select: none;
+}
+
+.cc-activity-tile.pip-mode > .cc-pip-handle {
+    display: block;
+}
+
+.cc-pip-handle::after {
+    content: "";
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    opacity: 0;
+    transition: opacity 140ms ease;
+    pointer-events: none;
+}
+
+.cc-activity-tile.pip-mode:hover > .cc-pip-handle::after,
+.cc-pip-handle:hover::after {
+    opacity: 0.75;
+}
+
+.cc-pip-handle.nw { top: 0; left: 0; cursor: nwse-resize; }
+.cc-pip-handle.nw::after { top: 4px; left: 4px; border-top: 2px solid rgba(255, 255, 255, 0.85); border-left: 2px solid rgba(255, 255, 255, 0.85); border-top-left-radius: 3px; }
+
+.cc-pip-handle.ne { top: 0; right: 0; cursor: nesw-resize; }
+.cc-pip-handle.ne::after { top: 4px; right: 4px; border-top: 2px solid rgba(255, 255, 255, 0.85); border-right: 2px solid rgba(255, 255, 255, 0.85); border-top-right-radius: 3px; }
+
+.cc-pip-handle.sw { bottom: 0; left: 0; cursor: nesw-resize; }
+.cc-pip-handle.sw::after { bottom: 4px; left: 4px; border-bottom: 2px solid rgba(255, 255, 255, 0.85); border-left: 2px solid rgba(255, 255, 255, 0.85); border-bottom-left-radius: 3px; }
+
+.cc-pip-handle.se { bottom: 0; right: 0; cursor: nwse-resize; }
+.cc-pip-handle.se::after { bottom: 4px; right: 4px; border-bottom: 2px solid rgba(255, 255, 255, 0.85); border-right: 2px solid rgba(255, 255, 255, 0.85); border-bottom-right-radius: 3px; }
+
+/* Self-tile substitution mode (leaves Discord's native call grid completely intact) */
+[data-cc-self-replaced="1"] {
+    position: relative !important;
+}
+
+[data-cc-self-replaced="1"] > :not(#cc-activity-tile) {
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+.cc-activity-tile.cc-self-slot {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    max-width: 100% !important;
+    max-height: 100% !important;
+    aspect-ratio: auto !important;
+    border-radius: inherit !important;
+    z-index: 25 !important;
+    margin: 0 !important;
+    background: #000000 !important;
 }
 
 .cc-pip-capture-shield {
@@ -499,6 +654,119 @@
     opacity: 0.75;
     background: rgba(255, 255, 255, 0.06);
     border-color: rgba(255, 255, 255, 0.12);
+}
+
+.cc-p2p-toggle {
+    flex-shrink: 0;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    color: rgba(236, 232, 255, 0.85);
+    background: rgba(255, 255, 255, 0.08);
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.cc-p2p-toggle:hover {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(196, 181, 253, 0.45);
+}
+
+.cc-p2p-toggle.on {
+    border-color: rgba(52, 211, 153, 0.6);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.42), rgba(5, 150, 105, 0.32));
+    color: #ecfdf5;
+    box-shadow: 0 0 14px rgba(16, 185, 129, 0.25);
+}
+
+.cc-active-session-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(239, 68, 68, 0.38);
+    background: rgba(239, 68, 68, 0.11);
+}
+
+.cc-active-dot {
+    flex-shrink: 0;
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    background: #ef4444;
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.24);
+}
+
+.cc-stop-btn {
+    flex-shrink: 0;
+    border: 1px solid rgba(248, 113, 113, 0.48);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    color: #ffffff;
+    background: linear-gradient(135deg, rgba(220, 38, 38, 0.9), rgba(185, 28, 28, 0.85));
+    transition: filter 120ms ease, transform 120ms ease;
+}
+
+.cc-stop-btn:hover {
+    filter: brightness(1.1);
+}
+
+.cc-stop-btn:disabled {
+    opacity: 0.65;
+    cursor: default;
+}
+
+.cc-mode-card:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    filter: saturate(0.45);
+    pointer-events: none;
+}
+
+.cc-stremio-install-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    margin: 4px 0 6px;
+    border-radius: 10px;
+    border: 1px solid rgba(167, 139, 250, 0.35);
+    background: rgba(110, 76, 240, 0.1);
+}
+
+.cc-stremio-install-title {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    color: #e9e4ff;
+}
+
+.cc-stremio-install-cmd {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(6, 4, 16, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #c4b5fd;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+}
+
+.cc-stremio-install-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    justify-content: flex-end;
 }
 
 .cc-mode-seg {
