@@ -1,1604 +1,5 @@
-import type { CinemaRoomSnapshot } from "./types";
-
-export function renderCinemaPlayerHtml(params: {
-    snapshot: CinemaRoomSnapshot;
-    embed: boolean;
-    isHost: boolean;
-    hostSecret?: string;
-}): string {
-    const safeBoot = JSON.stringify({
-        embed: params.embed,
-        isHost: params.isHost,
-        hostSecret: params.hostSecret || "",
-        snapshot: params.snapshot
-    }).replace(/</g, "\\u003c");
-
-    const title = params.snapshot.media?.title || "CinemaCord";
-    const subTitle = params.snapshot.media?.subtitle || "";
-    const fullTitle = subTitle ? `${title} - ${subTitle}` : title;
-    const escapedTitle = fullTitle.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-    return `<!doctype html>
-<html lang="es">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
-<meta name="theme-color" content="#040308" />
-<meta name="mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%236e4cf0'/%3E%3Cstop offset='100%25' stop-color='%23a78bfa'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='4' y='10' width='56' height='44' rx='12' fill='%230d0a1a' stroke='url(%23g)' stroke-width='4'/%3E%3Cpolygon points='26,21 44,32 26,43' fill='url(%23g)'/%3E%3C/svg%3E" />
-<title>${escapedTitle} · CinemaCord</title>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
-<style>
-  * { box-sizing: border-box; }
-  button:focus { outline: none; }
-  button:focus-visible {
-    outline: 1.5px solid rgba(157, 130, 255, 0.78);
-    outline-offset: 2px;
-  }
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    min-height: 100dvh;
-    background: #040308;
-    color: #f4f4f8;
-    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-    overflow: hidden;
-    user-select: none;
-  }
-  .stage:fullscreen,
-  .stage:-webkit-full-screen {
-    position: fixed !important;
-    inset: 0 !important;
-    width: 100vw !important;
-    height: 100dvh !important;
-    min-height: 100dvh !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    background: #040308 !important;
-  }
-  .stage {
-    /* Monitor-based scale (set via JS from screen resolution so controls never shrink in Discord tiles) */
-    --ui-unit: 16px;
-    --ui-icon: calc(var(--ui-unit) * 1.38);
-    --ui-icon-lg: calc(var(--ui-unit) * 1.65);
-    position: relative;
-    width: 100%;
-    height: 100%;
-    background: #040308;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-  }
-  .stage.idle { cursor: none; }
-  video {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    background: #000;
-    outline: none;
-    transition: transform 180ms ease;
-  }
-
-  /* Subtitles Custom Binary-Search Overlay */
-  .sub-overlay {
-    position: absolute;
-    left: 6%;
-    right: 6%;
-    bottom: calc(var(--ui-unit) * 6.2 + var(--sub-pos, 0px));
-    text-align: center;
-    font-size: calc(clamp(16px, 2.35vw, 34px) * var(--sub-scale, 1));
-    font-weight: 600;
-    line-height: 1.36;
-    color: #ffffff;
-    pointer-events: none;
-    z-index: 4;
-    display: none;
-    transition: bottom 200ms ease;
-    text-shadow:
-      0 2px 6px rgba(0, 0, 0, 0.96),
-      -1.5px -1.5px 0 #000,
-      1.5px -1.5px 0 #000,
-      -1.5px 1.5px 0 #000,
-      1.5px 1.5px 0 #000,
-      0 0 12px rgba(0, 0, 0, 0.85);
-  }
-  .stage.idle .sub-overlay,
-  .stage.sync-mode .sub-overlay {
-    bottom: calc(var(--ui-unit) * 2.1 + var(--sub-pos, 0px));
-  }
-  .stage.sync-mode .osc,
-  .stage.sync-mode .top-bar,
-  .stage.sync-mode .osd,
-  .stage.sync-mode .popover,
-  .stage.sync-mode .center-play {
-    opacity: 0 !important;
-    pointer-events: none !important;
-  }
-
-  /* Live Subtitle Sync Bar (DiscordP2P logic + Stremio purple aesthetic) */
-  .sync-bar {
-    position: absolute;
-    top: 22px;
-    left: 50%;
-    transform: translateX(-50%);
-    display: none;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 12px;
-    border-radius: 999px;
-    background: rgba(16, 13, 34, 0.88);
-    border: 1px solid rgba(157, 130, 255, 0.22);
-    backdrop-filter: blur(14px);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
-    z-index: 12;
-  }
-  .stage.sync-mode .sync-bar { display: flex; }
-  .sync-play, .sync-done {
-    width: 34px;
-    height: 34px;
-    border-radius: 999px;
-    border: none;
-    background: transparent;
-    color: rgba(255, 255, 255, 0.9);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    transition: transform 120ms ease, color 120ms ease;
-  }
-  .sync-play:hover, .sync-done:hover { color: #a78bfa; transform: scale(1.08); }
-  .sync-step {
-    width: 34px;
-    height: 34px;
-    border-radius: 999px;
-    border: none;
-    background: rgba(255, 255, 255, 0.09);
-    color: #fff;
-    font-size: 18px;
-    font-weight: 600;
-    line-height: 1;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    transition: background 120ms ease, transform 100ms ease;
-  }
-  .sync-step:hover { background: rgba(123, 91, 245, 0.85); }
-  .sync-step:active { transform: scale(0.94); }
-  .sync-val {
-    min-width: 64px;
-    padding: 4px 6px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: #c4b5fd;
-    font-size: 15px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    font-family: inherit;
-    text-align: center;
-  }
-  .sync-val:hover { color: #fff; }
-
-  /* Discrete optional Network HUD pill (hidden unless enabled) */
-  .net-hud {
-    position: absolute;
-    top: calc(var(--ui-unit) * 3.15);
-    left: calc(var(--ui-unit) * 1.15);
-    display: none;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(10, 9, 18, 0.36);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    color: rgba(244, 244, 248, 0.92);
-    font-size: 11px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: 0.01em;
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
-    pointer-events: none;
-    z-index: 6;
-    white-space: nowrap;
-  }
-  body.net-hud-on .net-hud { display: inline-flex; }
-  .net-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .net-dot.direct { background: #22c55e; box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }
-  .net-dot.turn { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.8); }
-  .net-dot.tunnel { background: #a78bfa; box-shadow: 0 0 8px rgba(167, 139, 250, 0.8); }
-
-  /* Minimalist borderless floating active viewers list (hover on people icon) */
-  .viewers-float {
-    position: absolute;
-    top: calc(var(--ui-unit) * 3.15);
-    right: calc(var(--ui-unit) * 1.25);
-    display: none;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 6px;
-    padding: 2px 0;
-    background: transparent;
-    border: none;
-    box-shadow: none;
-    z-index: 12;
-    pointer-events: auto;
-    max-height: 44vh;
-    overflow-y: auto;
-    opacity: 1;
-    transition: opacity 160ms ease;
-  }
-  .viewers-float.open { display: flex; }
-  .viewers-float.open.pinned { opacity: 0.3; }
-  .viewers-float.open.pinned:hover { opacity: 0.85; }
-  .viewer-float-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 1px 0;
-    background: transparent;
-    border: none;
-    max-width: min(240px, 60vw);
-  }
-  .viewer-float-name {
-    font-size: calc(var(--ui-unit) * 0.76);
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.95);
-    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.96), 0 0 2px rgba(0, 0, 0, 0.95);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .viewer-float-tag {
-    font-size: 10px;
-    font-weight: 700;
-    color: #d8c8ff;
-    text-shadow: 0 1px 5px rgba(0, 0, 0, 0.95);
-    opacity: 0.9;
-    flex-shrink: 0;
-  }
-  .viewer-float-avatar, .viewer-float-fallback {
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.85));
-  }
-  .viewer-float-avatar {
-    object-fit: cover;
-  }
-  .viewer-float-fallback {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    background: linear-gradient(135deg, #6e4cf0, #9d82ff);
-    color: #fff;
-    font-size: 10.5px;
-    font-weight: 700;
-    text-transform: uppercase;
-  }
-  .viewer-float-edit {
-    border: none;
-    background: transparent;
-    color: rgba(216, 200, 255, 0.9);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 0;
-    cursor: pointer;
-    font-family: inherit;
-    text-shadow: 0 1px 5px rgba(0, 0, 0, 0.95);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-  .viewer-float-edit:hover { color: #ffffff; }
-
-  /* Subtle 4-corner resize handles inside external Electron PiP window */
-  .popout-handle {
-    display: none;
-    position: absolute;
-    width: 18px;
-    height: 18px;
-    z-index: 30;
-    pointer-events: auto;
-    user-select: none;
-  }
-  body.popout-pip .popout-handle { display: block; }
-  .popout-handle::after {
-    content: "";
-    position: absolute;
-    width: 8px;
-    height: 8px;
-    opacity: 0;
-    transition: opacity 140ms ease;
-    pointer-events: none;
-  }
-  body.popout-pip .stage:hover .popout-handle::after,
-  .popout-handle:hover::after { opacity: 0.72; }
-  .popout-handle.nw { top: 0; left: 0; cursor: nwse-resize; }
-  .popout-handle.nw::after { top: 4px; left: 4px; border-top: 2px solid rgba(255,255,255,0.85); border-left: 2px solid rgba(255,255,255,0.85); border-top-left-radius: 3px; }
-  .popout-handle.ne { top: 0; right: 0; cursor: nesw-resize; }
-  .popout-handle.ne::after { top: 4px; right: 4px; border-top: 2px solid rgba(255,255,255,0.85); border-right: 2px solid rgba(255,255,255,0.85); border-top-right-radius: 3px; }
-  .popout-handle.sw { bottom: 0; left: 0; cursor: nesw-resize; }
-  .popout-handle.sw::after { bottom: 4px; left: 4px; border-bottom: 2px solid rgba(255,255,255,0.85); border-left: 2px solid rgba(255,255,255,0.85); border-bottom-left-radius: 3px; }
-  .popout-handle.se { bottom: 0; right: 0; cursor: nwse-resize; }
-  .popout-handle.se::after { bottom: 4px; right: 4px; border-bottom: 2px solid rgba(255,255,255,0.85); border-right: 2px solid rgba(255,255,255,0.85); border-bottom-right-radius: 3px; }
-
-  /* OSD status toast */
-  .osd {
-    position: absolute;
-    top: calc(var(--ui-unit) * 3.4);
-    left: calc(var(--ui-unit) * 1.4);
-    font-size: calc(var(--ui-unit) * 0.94);
-    font-weight: 600;
-    color: #fff;
-    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.92);
-    opacity: 0;
-    transition: opacity 160ms ease;
-    pointer-events: none;
-    z-index: 9;
-  }
-  .osd.visible { opacity: 1; }
-
-  /* Top Bar (Stremio clean gradient header) */
-  .top-bar {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 0;
-    padding: calc(var(--ui-unit) * 0.95) calc(var(--ui-unit) * 1.4) calc(var(--ui-unit) * 2.1);
-    background: linear-gradient(to bottom, rgba(7, 5, 16, 0.84) 0%, rgba(7, 5, 16, 0.42) 55%, rgba(7, 5, 16, 0) 100%);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: calc(var(--ui-unit) * 0.8);
-    opacity: 1;
-    transition: opacity 220ms ease;
-    z-index: 6;
-    pointer-events: none;
-  }
-  .stage.idle .top-bar {
-    opacity: 0;
-    pointer-events: none;
-  }
-  .top-left, .top-right {
-    display: flex;
-    align-items: center;
-    gap: calc(var(--ui-unit) * 0.45);
-    min-width: 0;
-    pointer-events: auto;
-  }
-  .viewer-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: calc(var(--ui-unit) * 0.36);
-    padding: calc(var(--ui-unit) * 0.26) calc(var(--ui-unit) * 0.56);
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(10, 10, 18, 0.32);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    color: #f4f4f8;
-    font-size: calc(var(--ui-unit) * 0.78);
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    font-family: inherit;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
-  }
-  .viewer-pill:hover {
-    background: rgba(123, 91, 245, 0.85);
-    border-color: transparent;
-    transform: scale(1.05);
-  }
-  .viewer-pill svg {
-    width: calc(var(--ui-unit) * 1.05);
-    height: calc(var(--ui-unit) * 1.05);
-  }
-  .movie-title {
-    font-size: calc(var(--ui-unit) * 0.88);
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.94);
-    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    letter-spacing: 0.01em;
-  }
-
-  /* Frozen last video frame shown darkened during seek / epoch reload */
-  .freeze-frame {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    pointer-events: none;
-    z-index: 1;
-    opacity: 0;
-    transition: opacity 160ms ease;
-  }
-  .freeze-frame.visible { opacity: 1; }
-
-  /* Stremio-Style Pure-Title Masked Loading Overlay (last frame stays visible darkened behind) */
-  .waiting-card {
-    position: absolute;
-    inset: 0;
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    background: rgba(0, 0, 0, 0.56);
-    z-index: 7;
-    pointer-events: none;
-    text-align: center;
-    --load-pct: 12%;
-  }
-  .stremio-loader-brand {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    max-width: min(74vw, 520px);
-    max-height: min(26vh, 170px);
-    min-height: 46px;
-  }
-  .stremio-logo-wrap {
-    position: relative;
-    display: none;
-    align-items: center;
-    justify-content: center;
-    max-width: 100%;
-    max-height: min(24vh, 155px);
-  }
-  .stremio-logo-wrap.visible { display: inline-flex; }
-  .stremio-logo-base {
-    display: block;
-    max-width: min(70vw, 480px);
-    max-height: min(22vh, 145px);
-    width: auto;
-    height: auto;
-    object-fit: contain;
-    opacity: 0.22;
-    filter: grayscale(20%);
-    user-select: none;
-  }
-  .stremio-logo-fill {
-    position: absolute;
-    inset: 0;
-    margin: auto;
-    max-width: min(70vw, 480px);
-    max-height: min(22vh, 145px);
-    width: auto;
-    height: auto;
-    object-fit: contain;
-    opacity: 1;
-    filter: brightness(1.1);
-    clip-path: inset(0 calc(100% - var(--load-pct, 12%)) 0 0);
-    will-change: clip-path;
-    transition: clip-path 200ms linear;
-    user-select: none;
-  }
-  .stremio-title-wrap {
-    position: relative;
-    display: inline-block;
-    max-width: min(78vw, 600px);
-    font-size: clamp(22px, 4.2vw, 42px);
-    font-weight: 800;
-    letter-spacing: -0.02em;
-    line-height: 1.15;
-    text-transform: uppercase;
-  }
-  .stremio-title-wrap.hidden { display: none; }
-  .stremio-title-mask {
-    display: block;
-    word-break: break-word;
-    color: transparent;
-    background-image: linear-gradient(
-      90deg,
-      #ffffff 0%,
-      #ffffff var(--load-pct, 12%),
-      rgba(255, 255, 255, 0.22) var(--load-pct, 12%),
-      rgba(255, 255, 255, 0.22) 100%
-    );
-    -webkit-background-clip: text;
-    background-clip: text;
-  }
-  @keyframes ccSpin { to { transform: rotate(360deg); } }
-
-  .center-transport {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: calc(var(--ui-unit) * 2.0);
-    z-index: 7;
-    pointer-events: none;
-    opacity: 1;
-    transition: opacity 180ms ease, transform 180ms ease;
-  }
-  .stage.idle .center-transport,
-  .stage.loading-active .center-transport,
-  .stage.sync-mode .center-transport,
-  .stage.os-pip-active .center-transport,
-  .center-transport.hidden {
-    opacity: 0 !important;
-    pointer-events: none !important;
-    transform: translate(-50%, -50%) scale(0.94);
-  }
-  .center-transport > button {
-    pointer-events: auto;
-  }
-  .stage.idle .center-transport > button,
-  .stage.loading-active .center-transport > button,
-  .stage.sync-mode .center-transport > button,
-  .stage.os-pip-active .center-transport > button,
-  .center-transport.hidden > button {
-    pointer-events: none !important;
-  }
-  .center-step-btn {
-    width: calc(var(--ui-unit) * 4.25);
-    height: calc(var(--ui-unit) * 4.25);
-    border: none;
-    background: transparent;
-    padding: 0;
-    color: rgba(255, 255, 255, 0.94);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    filter: drop-shadow(0 3px 10px rgba(0, 0, 0, 0.78)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
-    transition: transform 140ms ease, color 140ms ease, filter 140ms ease, opacity 140ms ease;
-  }
-  .center-step-btn svg {
-    width: calc(var(--ui-unit) * 2.65);
-    height: calc(var(--ui-unit) * 2.65);
-  }
-  .center-step-btn:hover {
-    transform: scale(1.12);
-    color: #fff;
-    filter: drop-shadow(0 4px 16px rgba(139, 110, 255, 0.75)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.9));
-  }
-  .center-step-btn:active {
-    transform: scale(0.95);
-  }
-  .center-step-btn.locked-ctrl {
-    opacity: 0.34;
-    cursor: not-allowed;
-  }
-  .center-step-btn.locked-ctrl:hover,
-  .center-step-btn.locked-ctrl:active {
-    transform: none;
-    color: rgba(255, 255, 255, 0.94);
-    filter: drop-shadow(0 3px 10px rgba(0, 0, 0, 0.78)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
-  }
-  .center-play {
-    width: calc(var(--ui-unit) * 4.9);
-    height: calc(var(--ui-unit) * 4.9);
-    border: none;
-    background: transparent;
-    padding: 0;
-    color: #fff;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.82)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.92));
-    transition: transform 150ms ease, color 150ms ease, filter 150ms ease, opacity 150ms ease;
-  }
-  .center-play svg {
-    width: calc(var(--ui-unit) * 3.1);
-    height: calc(var(--ui-unit) * 3.1);
-  }
-  .center-play:hover {
-    transform: scale(1.1);
-    color: #fff;
-    filter: drop-shadow(0 5px 18px rgba(139, 110, 255, 0.8)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.92));
-  }
-  .center-play:active {
-    transform: scale(0.95);
-  }
-  .center-play.locked-ctrl {
-    opacity: 0.36;
-    cursor: not-allowed;
-  }
-  .center-play.locked-ctrl:hover,
-  .center-play.locked-ctrl:active {
-    transform: none;
-    color: #fff;
-    filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.82)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.92));
-  }
-  .stage.loading-active .osc {
-    opacity: 0 !important;
-    pointer-events: none !important;
-  }
-
-  /* Bottom Stremio OSC Deck */
-  .osc {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    padding: calc(var(--ui-unit) * 2.8) calc(var(--ui-unit) * 1.4) calc(var(--ui-unit) * 0.92);
-    background: linear-gradient(to top, rgba(6, 4, 14, 0.92) 0%, rgba(6, 4, 14, 0.56) 56%, rgba(6, 4, 14, 0) 100%);
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.48);
-    opacity: 1;
-    transition: opacity 220ms ease;
-    z-index: 6;
-  }
-  .stage.idle .osc {
-    opacity: 0;
-    pointer-events: none;
-  }
-  .time-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: calc(var(--ui-unit) * 0.74);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    color: rgba(255, 255, 255, 0.9);
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
-    line-height: 1;
-  }
-  .seek-wrap {
-    position: relative;
-    width: 100%;
-    height: calc(var(--ui-unit) * 1.15);
-    display: flex;
-    align-items: center;
-    cursor: pointer;
-    touch-action: none;
-  }
-  .seek-wrap.locked { cursor: not-allowed; }
-  .seek-track {
-    position: relative;
-    width: 100%;
-    height: calc(var(--ui-unit) * 0.22);
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.22);
-    transition: height 120ms ease;
-  }
-  .seek-wrap:not(.locked):hover .seek-track { height: calc(var(--ui-unit) * 0.34); }
-  .seek-buf {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 0%;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.28);
-  }
-  .seek-fill {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 0%;
-    border-radius: 999px;
-    background: linear-gradient(90deg, #6d4aff, #9d82ff);
-  }
-  .seek-thumb {
-    position: absolute;
-    top: 50%;
-    left: 0%;
-    width: calc(var(--ui-unit) * 0.78);
-    height: calc(var(--ui-unit) * 0.78);
-    border-radius: 999px;
-    background: #c4b5fd;
-    transform: translate(-50%, -50%) scale(0.9);
-    box-shadow: 0 0 10px rgba(139, 92, 246, 0.95), 0 0 0 3px rgba(157, 130, 255, 0.25);
-    transition: transform 120ms ease;
-  }
-  .seek-wrap:not(.locked):hover .seek-thumb {
-    transform: translate(-50%, -50%) scale(1.15);
-    background: #ffffff;
-  }
-  .hover-time {
-    position: absolute;
-    bottom: calc(var(--ui-unit) * 1.25);
-    transform: translateX(-50%);
-    padding: calc(var(--ui-unit) * 0.2) calc(var(--ui-unit) * 0.45);
-    border-radius: 6px;
-    background: rgba(16, 13, 34, 0.92);
-    border: 1px solid rgba(157, 130, 255, 0.22);
-    font-size: calc(var(--ui-unit) * 0.72);
-    font-variant-numeric: tabular-nums;
-    color: #fff;
-    display: none;
-    pointer-events: none;
-    white-space: nowrap;
-  }
-
-  .osc-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: calc(var(--ui-unit) * 0.65);
-    min-height: calc(var(--ui-unit) * 1.85);
-  }
-  .osc-group {
-    display: flex;
-    align-items: center;
-    gap: calc(var(--ui-unit) * 0.42);
-    min-width: 0;
-  }
-  .osc-group.right { gap: calc(var(--ui-unit) * 0.5); }
-
-  /* Crisp unboxed white Stremio icons (uniform monitor-based scale across all window sizes!) */
-  .icon-btn {
-    background: transparent;
-    border: none;
-    padding: calc(var(--ui-unit) * 0.2);
-    margin: 0;
-    color: rgba(255, 255, 255, 0.88);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    text-decoration: none;
-    flex-shrink: 0;
-    transition: color 120ms ease, transform 120ms ease, opacity 120ms ease;
-  }
-  .icon-btn svg {
-    width: var(--ui-icon);
-    height: var(--ui-icon);
-    display: block;
-  }
-  #topBackBtn {
-    padding: calc(var(--ui-unit) * 0.25);
-  }
-  #topBackBtn svg {
-    width: calc(var(--ui-unit) * 2.15);
-    height: calc(var(--ui-unit) * 2.15);
-  }
-  .icon-btn:hover { color: #ffffff; transform: scale(1.1); }
-  .icon-btn.accent { color: #a78bfa; }
-  .icon-btn.locked-ctrl { opacity: 0.34; cursor: not-allowed; }
-  .icon-btn.locked-ctrl:hover { transform: none; color: rgba(255, 255, 255, 0.5); }
-
-  .vol-box {
-    display: inline-flex;
-    align-items: center;
-    gap: calc(var(--ui-unit) * 0.48);
-  }
-  .vol-slider {
-    width: clamp(66px, 18vw, 114px);
-    height: calc(var(--ui-unit) * 0.24);
-    appearance: none;
-    -webkit-appearance: none;
-    background: linear-gradient(to right, #ffffff var(--vol-pct, 50%), rgba(255, 255, 255, 0.26) var(--vol-pct, 50%));
-    border-radius: 999px;
-    outline: none;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-  .vol-pct {
-    font-size: calc(var(--ui-unit) * 0.72);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    color: rgba(255, 255, 255, 0.86);
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
-    min-width: calc(var(--ui-unit) * 2.15);
-    user-select: none;
-  }
-  .vol-slider::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: calc(var(--ui-unit) * 0.7);
-    height: calc(var(--ui-unit) * 0.7);
-    border-radius: 999px;
-    background: #ffffff;
-    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
-    cursor: pointer;
-  }
-  .vol-slider::-moz-range-thumb {
-    width: calc(var(--ui-unit) * 0.7);
-    height: calc(var(--ui-unit) * 0.7);
-    border: none;
-    border-radius: 999px;
-    background: #ffffff;
-    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
-    cursor: pointer;
-  }
-
-  /* Transparent Frosted Popover Card for Controls */
-  .popover {
-    position: absolute;
-    bottom: calc(var(--ui-unit) * 4.4);
-    right: calc(var(--ui-unit) * 1.4);
-    min-width: calc(var(--ui-unit) * 14.2);
-    max-width: min(calc(var(--ui-unit) * 22), calc(100vw - 24px));
-    max-height: min(64vh, calc(100vh - 108px));
-    overflow-y: auto;
-    padding: calc(var(--ui-unit) * 0.74);
-    border-radius: calc(var(--ui-unit) * 0.92);
-    background: rgba(10, 10, 18, 0.38);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 14px 42px rgba(0, 0, 0, 0.45);
-    backdrop-filter: blur(14px) saturate(130%);
-    -webkit-backdrop-filter: blur(14px) saturate(130%);
-    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.88);
-    display: none;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.25);
-    z-index: 10;
-  }
-  .popover.open { display: flex; }
-  .popover.wide { max-width: min(calc(var(--ui-unit) * 38), calc(100vw - 24px)); width: max-content; }
-
-  /* Magnet External-Source Warning Modal */
-  .warn-backdrop {
-    position: absolute;
-    inset: 0;
-    background: rgba(4, 3, 10, 0.72);
-    backdrop-filter: blur(8px);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-    z-index: 25;
-  }
-  .warn-backdrop.open { display: flex; }
-  .warn-card {
-    width: min(calc(var(--ui-unit) * 26), calc(100vw - 28px));
-    max-height: calc(100vh - 32px);
-    overflow-y: auto;
-    padding: calc(var(--ui-unit) * 1.1) calc(var(--ui-unit) * 1.2);
-    border-radius: calc(var(--ui-unit) * 0.92);
-    background: rgba(16, 13, 34, 0.97);
-    border: 1px solid rgba(251, 191, 36, 0.36);
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.88);
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.65);
-    color: #f4f4f8;
-  }
-  .warn-title {
-    display: flex;
-    align-items: center;
-    gap: calc(var(--ui-unit) * 0.5);
-    font-size: calc(var(--ui-unit) * 0.9);
-    font-weight: 700;
-    color: #fde68a;
-  }
-  .warn-body {
-    font-size: calc(var(--ui-unit) * 0.74);
-    line-height: 1.48;
-    color: rgba(244, 244, 248, 0.84);
-  }
-  .warn-body strong { color: #ffffff; }
-  .warn-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: calc(var(--ui-unit) * 0.55);
-    margin-top: calc(var(--ui-unit) * 0.2);
-  }
-  .warn-btn {
-    border: none;
-    border-radius: calc(var(--ui-unit) * 0.52);
-    padding: calc(var(--ui-unit) * 0.48) calc(var(--ui-unit) * 0.88);
-    font-size: calc(var(--ui-unit) * 0.74);
-    font-weight: 600;
-    font-family: inherit;
-    cursor: pointer;
-    transition: filter 120ms ease, background 120ms ease;
-  }
-  .warn-btn.cancel {
-    background: rgba(255, 255, 255, 0.1);
-    color: #e5e7eb;
-  }
-  .warn-btn.cancel:hover { background: rgba(255, 255, 255, 0.18); }
-  .warn-btn.confirm {
-    background: #6d4aff;
-    color: #ffffff;
-  }
-  .warn-btn.confirm:hover { filter: brightness(1.12); }
-  .warn-btn.guide {
-    background: rgba(157, 130, 255, 0.16);
-    color: #ddd6fe;
-    margin-right: auto;
-  }
-  .warn-btn.guide:hover { background: rgba(157, 130, 255, 0.28); color: #fff; }
-  .warn-guide {
-    display: none;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.48);
-    padding: calc(var(--ui-unit) * 0.68);
-    border-radius: calc(var(--ui-unit) * 0.62);
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(157, 130, 255, 0.22);
-    font-size: calc(var(--ui-unit) * 0.68);
-    line-height: 1.44;
-    color: rgba(244, 244, 248, 0.88);
-  }
-  .warn-guide.open { display: flex; }
-  .warn-guide-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: calc(var(--ui-unit) * 0.42);
-  }
-  .warn-chip-btn {
-    border: 1px solid rgba(157, 130, 255, 0.34);
-    background: rgba(109, 74, 255, 0.2);
-    color: #e9d5ff;
-    border-radius: calc(var(--ui-unit) * 0.42);
-    padding: calc(var(--ui-unit) * 0.28) calc(var(--ui-unit) * 0.56);
-    font-size: calc(var(--ui-unit) * 0.65);
-    font-weight: 600;
-    font-family: inherit;
-    cursor: pointer;
-    text-decoration: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .warn-chip-btn:hover { background: rgba(123, 91, 245, 0.72); color: #fff; border-color: transparent; }
-  .popover::-webkit-scrollbar,
-  .pop-sub-list::-webkit-scrollbar,
-  .pop-sub-variants::-webkit-scrollbar { width: 5px; height: 5px; }
-  .popover::-webkit-scrollbar-thumb,
-  .pop-sub-list::-webkit-scrollbar-thumb,
-  .pop-sub-variants::-webkit-scrollbar-thumb {
-    background: rgba(167, 139, 250, 0.25);
-    border-radius: 999px;
-  }
-
-  /* 3-Column Subtitles Card (scales proportionally with viewport!) */
-  .pop-sub-grid {
-    display: flex;
-    align-items: stretch;
-    gap: calc(var(--ui-unit) * 0.8);
-    min-width: calc(var(--ui-unit) * 31);
-    max-width: 100%;
-  }
-  .pop-sub-col-title {
-    padding: calc(var(--ui-unit) * 0.25) calc(var(--ui-unit) * 0.6) calc(var(--ui-unit) * 0.5);
-    font-size: calc(var(--ui-unit) * 0.74);
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.92);
-    letter-spacing: 0.01em;
-    white-space: nowrap;
-  }
-  .pop-sub-list {
-    width: calc(var(--ui-unit) * 10);
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.18);
-    max-height: 44vh;
-    overflow-y: auto;
-  }
-  .pop-sub-variants {
-    width: calc(var(--ui-unit) * 12);
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.18);
-    max-height: 44vh;
-    overflow-y: auto;
-    padding-left: calc(var(--ui-unit) * 0.75);
-    border-left: 1px solid rgba(255, 255, 255, 0.07);
-  }
-  .pop-sub-controls {
-    width: calc(var(--ui-unit) * 10.2);
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.6);
-    padding-left: calc(var(--ui-unit) * 0.75);
-    border-left: 1px solid rgba(255, 255, 255, 0.07);
-  }
-
-  .pop-head {
-    padding: calc(var(--ui-unit) * 0.25) calc(var(--ui-unit) * 0.6) calc(var(--ui-unit) * 0.38);
-    font-size: calc(var(--ui-unit) * 0.68);
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.56);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-  .pop-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: calc(var(--ui-unit) * 0.55);
-    width: 100%;
-    padding: calc(var(--ui-unit) * 0.48) calc(var(--ui-unit) * 0.68);
-    border: none;
-    border-radius: calc(var(--ui-unit) * 0.58);
-    background: transparent;
-    color: rgba(255, 255, 255, 0.84);
-    font-size: calc(var(--ui-unit) * 0.76);
-    font-weight: 500;
-    text-align: left;
-    cursor: pointer;
-    font-family: inherit;
-    transition: background 110ms ease, color 110ms ease;
-  }
-  .pop-item:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
-  .pop-item.active, .pop-item.expanded {
-    background: rgba(255, 255, 255, 0.09);
-    color: #ffffff;
-    font-weight: 600;
-  }
-  .pop-item-stack {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    gap: 2px;
-    flex: 1;
-  }
-  .pop-item-main {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pop-item-sub {
-    font-size: calc(var(--ui-unit) * 0.66);
-    color: rgba(255, 255, 255, 0.48);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .pop-dot {
-    width: calc(var(--ui-unit) * 0.38);
-    height: calc(var(--ui-unit) * 0.38);
-    min-width: 6px;
-    min-height: 6px;
-    border-radius: 999px;
-    background: #22c55e;
-    box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
-    flex-shrink: 0;
-  }
-  .pop-badge {
-    font-size: calc(var(--ui-unit) * 0.66);
-    color: rgba(255, 255, 255, 0.55);
-    flex-shrink: 0;
-  }
-  .pop-item-add {
-    color: #a78bfa;
-    font-size: calc(var(--ui-unit) * 0.72);
-    margin-top: 4px;
-  }
-  .pop-sub-empty {
-    padding: 12px 10px;
-    font-size: calc(var(--ui-unit) * 0.72);
-    color: rgba(255, 255, 255, 0.48);
-    line-height: 1.4;
-  }
-
-  /* Subtitles Settings Steppers (matches Stremio dark pill steppers) */
-  .sub-ctrl-group {
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--ui-unit) * 0.36);
-    padding: 0 2px;
-  }
-  .sub-ctrl-label {
-    font-size: calc(var(--ui-unit) * 0.68);
-    font-weight: 500;
-    color: rgba(255, 255, 255, 0.62);
-  }
-  .sub-ctrl-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-    padding: calc(var(--ui-unit) * 0.2);
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.04);
-  }
-  .sub-ctrl-btn {
-    width: calc(var(--ui-unit) * 2.05);
-    height: calc(var(--ui-unit) * 1.85);
-    border: none;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    color: #fff;
-    font-size: calc(var(--ui-unit) * 0.96);
-    font-weight: 500;
-    line-height: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    font-family: inherit;
-    transition: background 110ms ease;
-  }
-  .sub-ctrl-btn:hover { background: rgba(123, 91, 245, 0.85); }
-  .sub-ctrl-val {
-    font-size: calc(var(--ui-unit) * 0.72);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    color: #f4f4f8;
-    min-width: calc(var(--ui-unit) * 2.7);
-    text-align: center;
-  }
-  .sub-sync-launch {
-    margin-top: 2px;
-    padding: calc(var(--ui-unit) * 0.48) calc(var(--ui-unit) * 0.62);
-    border: none;
-    border-radius: calc(var(--ui-unit) * 0.58);
-    background: rgba(123, 91, 245, 0.18);
-    color: #c4b5fd;
-    font-size: calc(var(--ui-unit) * 0.72);
-    font-weight: 600;
-    font-family: inherit;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    transition: background 120ms ease, color 120ms ease;
-  }
-  .sub-sync-launch:hover { background: rgba(123, 91, 245, 0.9); color: #fff; }
-
-  /* Stats & Viewers Popover Card */
-  .stats-card { padding: calc(var(--ui-unit) * 0.28) calc(var(--ui-unit) * 0.38); min-width: calc(var(--ui-unit) * 18.5); max-width: min(360px, 86vw); }
-  .stats-title {
-    font-size: calc(var(--ui-unit) * 0.84);
-    font-weight: 700;
-    color: #fff;
-    margin-bottom: calc(var(--ui-unit) * 0.58);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .viewer-list-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-bottom: calc(var(--ui-unit) * 0.72);
-    padding-bottom: calc(var(--ui-unit) * 0.62);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    max-height: 170px;
-    overflow-y: auto;
-  }
-  .viewer-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 6px;
-    border-radius: 8px;
-    background: rgba(255, 255, 255, 0.04);
-  }
-  .viewer-avatar, .viewer-avatar-fallback {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .viewer-avatar {
-    object-fit: cover;
-    background: rgba(255, 255, 255, 0.08);
-  }
-  .viewer-avatar-fallback {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    background: linear-gradient(135deg, #6e4cf0, #9d82ff);
-    color: #fff;
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-  }
-  .viewer-name {
-    font-size: calc(var(--ui-unit) * 0.76);
-    font-weight: 600;
-    color: #f4f4f8;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1;
-    min-width: 0;
-  }
-  .viewer-tag {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 999px;
-    background: rgba(139, 110, 255, 0.24);
-    color: #d8c8ff;
-    flex-shrink: 0;
-  }
-  .viewer-tag.you {
-    background: rgba(255, 255, 255, 0.1);
-    color: rgba(255, 255, 255, 0.78);
-  }
-  .viewer-edit-btn {
-    border: none;
-    background: rgba(255, 255, 255, 0.08);
-    color: #d8c8ff;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 8px;
-    border-radius: 999px;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .viewer-edit-btn:hover { background: rgba(123, 91, 245, 0.75); color: #fff; }
-  .stats-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: calc(var(--ui-unit) * 0.72) calc(var(--ui-unit) * 0.62);
-  }
-  .stats-cell { display: flex; flex-direction: column; gap: 3px; }
-  .stats-label { font-size: calc(var(--ui-unit) * 0.68); color: rgba(255, 255, 255, 0.52); }
-  .stats-val {
-    font-size: calc(var(--ui-unit) * 0.82);
-    font-weight: 700;
-    color: #fff;
-    font-variant-numeric: tabular-nums;
-  }
-  .stats-actions {
-    display: flex;
-    gap: calc(var(--ui-unit) * 0.4);
-    margin-top: calc(var(--ui-unit) * 0.72);
-    padding-top: calc(var(--ui-unit) * 0.62);
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-  }
-  .stats-action-btn {
-    flex: 1;
-    padding: calc(var(--ui-unit) * 0.45) calc(var(--ui-unit) * 0.56);
-    border-radius: calc(var(--ui-unit) * 0.5);
-    border: none;
-    background: rgba(255, 255, 255, 0.08);
-    color: #e5e7eb;
-    font-size: calc(var(--ui-unit) * 0.72);
-    font-weight: 600;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .stats-action-btn:hover { background: rgba(123, 91, 245, 0.85); color: #fff; }
-
-  /* Embed visibility & narrow Discord tile responsiveness */
-  #returnCallBtn { display: none !important; }
-  body.embed-mode.show-return-call:not(.popout-pip) #returnCallBtn { display: inline-flex !important; }
-  #returnCallBtn.join-call { color: #4ade80; }
-  #returnCallBtn.join-call:hover { color: #86efac; }
-  body:not(.pip-active) #popoutBtn,
-  body.popout-pip #popoutBtn,
-  body:not(.can-popout) #popoutBtn { display: none !important; }
-  @media (max-width: 720px) {
-    .pop-sub-grid { min-width: 0; flex-wrap: wrap; gap: 10px; }
-    .pop-sub-list, .pop-sub-variants, .pop-sub-controls {
-      width: auto;
-      min-width: 150px;
-      flex: 1 1 150px;
-      max-height: 28vh;
-    }
-    .pop-sub-variants, .pop-sub-controls {
-      padding-left: 0;
-      border-left: none;
-      padding-top: 8px;
-      border-top: 1px solid rgba(255, 255, 255, 0.07);
-    }
-  }
-  @media (max-width: 680px) {
-    #statsBtn, #speedBtn, #aspectBtn { display: none; }
-    .popover { right: 10px; bottom: calc(var(--ui-unit) * 4.2); padding: 10px; }
-    .popover.wide { width: calc(100vw - 20px); max-width: calc(100vw - 20px); }
-  }
-  @media (max-width: 500px) {
-    .top-bar { padding: calc(var(--ui-unit) * 0.55) calc(var(--ui-unit) * 0.75) calc(var(--ui-unit) * 1.1); gap: calc(var(--ui-unit) * 0.4); }
-    .osc { padding: calc(var(--ui-unit) * 1.4) calc(var(--ui-unit) * 0.75) calc(var(--ui-unit) * 0.55); gap: calc(var(--ui-unit) * 0.35); }
-    .osc-row { gap: calc(var(--ui-unit) * 0.3); }
-    .osc-group, .osc-group.right { gap: calc(var(--ui-unit) * 0.25); }
-    .vol-pct { display: none; }
-    .center-transport { gap: calc(var(--ui-unit) * 1.0); }
-  }
-  @media (max-height: 300px) {
-    .top-bar { padding-top: calc(var(--ui-unit) * 0.45); padding-bottom: calc(var(--ui-unit) * 0.8); }
-    .osc { padding-top: calc(var(--ui-unit) * 1.1); padding-bottom: calc(var(--ui-unit) * 0.45); }
-    .popover { bottom: calc(var(--ui-unit) * 3.5); max-height: calc(100vh - 54px); }
-  }
-  body.pip-active .stage { cursor: grab; }
-  body.pip-active .osc, body.pip-active .top-bar { cursor: default; }
-  /* Compact / unfocused call tile: hide all controls so only clicking to open Focus view works */
-  body.compact-tile .top-bar,
-  body.compact-tile .osc,
-  body.compact-tile .center-transport,
-  body.compact-tile .popover,
-  body.compact-tile .viewers-float,
-  body.compact-tile .net-hud,
-  body.compact-tile .osd,
-  body.compact-tile .sync-bar,
-  body.compact-tile .sub-overlay {
-    opacity: 0 !important;
-    pointer-events: none !important;
-    display: none !important;
-  }
-  body.compact-tile .stage,
-  body.compact-tile .stage.idle,
-  body.compact-tile video {
-    cursor: pointer !important;
-  }
-  .stage.os-pip-active .top-bar,
-  .stage.os-pip-active .osc,
-  .stage.os-pip-active .center-transport,
-  .stage.os-pip-active .sub-overlay,
-  .stage.os-pip-active .osd {
-    opacity: 0 !important;
-    pointer-events: none !important;
-  }
-  .stage.os-pip-active video { opacity: 0.08; transition: opacity .2s ease; }
-  .os-pip-notice {
-    position: absolute; inset: 0; z-index: 42; display: none;
-    align-items: center; justify-content: center; padding: 20px;
-    background: radial-gradient(circle at center, rgba(16, 12, 29, 0.88), rgba(4, 3, 8, 0.96));
-    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-  }
-  .stage.os-pip-active .os-pip-notice { display: flex; }
-  .os-pip-card {
-    max-width: 390px; width: 100%; border-radius: 16px; padding: 18px 20px;
-    background: rgba(20, 16, 36, 0.94); border: 1px solid rgba(167, 139, 250, 0.34);
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65); text-align: center;
-    display: flex; flex-direction: column; gap: 10px; align-items: center;
-  }
-  .os-pip-title {
-    font-size: 15px; font-weight: 700; color: #f4f2ff; letter-spacing: 0.01em;
-  }
-  .os-pip-text {
-    font-size: 13px; line-height: 1.45; color: rgba(236, 232, 255, 0.86); margin: 0;
-  }
-  .os-pip-hint {
-    font-size: 11.5px; line-height: 1.4; color: rgba(203, 194, 240, 0.68); margin: 0;
-  }
-  .os-pip-btn {
-    margin-top: 4px; padding: 8px 16px; border-radius: 999px; border: 1px solid rgba(167, 139, 250, 0.45);
-    background: linear-gradient(135deg, rgba(124, 58, 237, 0.88), rgba(109, 40, 217, 0.92));
-    color: #ffffff; font-size: 13px; font-weight: 600; cursor: pointer;
-  }
-  .os-pip-btn:active { transform: scale(0.97); }
-  .ended-overlay {
-    position: absolute; inset: 0; z-index: 48; display: none;
-    align-items: center; justify-content: center; padding: 24px;
-    background: radial-gradient(circle at center, rgba(18, 13, 34, 0.94), rgba(4, 3, 8, 0.98));
-    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-  }
-  .ended-overlay.open { display: flex; }
-  .ended-card {
-    max-width: 400px; width: 100%; border-radius: 16px; padding: 22px 24px;
-    background: rgba(20, 16, 36, 0.96); border: 1px solid rgba(167, 139, 250, 0.36);
-    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72); text-align: center;
-    display: flex; flex-direction: column; gap: 10px; align-items: center;
-  }
-  .ended-title { font-size: 17px; font-weight: 700; color: #f5f3ff; }
-  .ended-text { font-size: 14px; line-height: 1.48; color: rgba(236, 232, 255, 0.88); margin: 0; }
-  @media (pointer: coarse) {
-    .seek-wrap { height: calc(var(--ui-unit) * 1.35); }
-    .seek-track { height: calc(var(--ui-unit) * 0.28); }
-    .seek-thumb { width: calc(var(--ui-unit) * 0.92); height: calc(var(--ui-unit) * 0.92); }
-    .sub-overlay { font-size: calc(clamp(19px, 3vw, 36px) * var(--sub-scale, 1)); }
-    .waiting-text, .ended-text { font-size: 16px; }
-    .stage:not(.idle):not(.loading-active):not(.sync-mode) .center-transport {
-      opacity: 1 !important;
-      transform: translate(-50%, -50%) scale(1) !important;
-    }
-  }
-  @media (max-width: 480px) {
-    .osc-group, .osc-group.right { gap: calc(var(--ui-unit) * 0.42); }
-    .vol-slider { width: clamp(58px, 22vw, 88px); }
-  }
-</style>
-</head>
-<body>
-  <div class="stage" id="stage">
-    <input id="subFileInput" type="file" accept=".srt,.vtt,.ass,.ssa" style="display:none" />
-    <video id="videoEl" playsinline preload="auto"></video>
-    <canvas class="freeze-frame" id="freezeFrame" aria-hidden="true"></canvas>
-    <div class="sub-overlay" id="subOverlay"></div>
-
-    <div class="osd" id="osdPill"></div>
-    <div class="net-hud" id="netHud" aria-hidden="true"><span class="net-dot tunnel" id="netHudDot"></span><span id="netHudText">Túnel</span></div>
-    <div class="viewers-float" id="viewersFloat" aria-label="Personas conectadas"></div>
-    <div class="popout-handle nw" data-corner="nw" title="Redimensionar"></div>
-    <div class="popout-handle ne" data-corner="ne" title="Redimensionar"></div>
-    <div class="popout-handle sw" data-corner="sw" title="Redimensionar"></div>
-    <div class="popout-handle se" data-corner="se" title="Redimensionar"></div>
-
-    <div class="os-pip-notice" id="osPipNotice" aria-live="polite">
-      <div class="os-pip-card">
-        <div class="os-pip-title">Picture-in-Picture activo</div>
-        <p class="os-pip-text">Minimiza el navegador o cambia a Discord (sin cerrar esta pesta&#241;a) para ver los controles de la llamada debajo.</p>
-        <p class="os-pip-hint">Si abriste esto dentro de Discord, toca &#8942; &rarr; Abrir en navegador para moverte libremente a la llamada.</p>
-        <button class="os-pip-btn" id="osPipExitBtn" type="button">Volver al reproductor</button>
-      </div>
-    </div>
-
-    <div class="ended-overlay" id="sessionEndedOverlay" role="alertdialog" aria-live="assertive">
-      <div class="ended-card">
-        <div class="ended-title">CinemaCord</div>
-        <p class="ended-text" id="sessionEndedText">El host ha terminado la sesi&#243;n.</p>
-      </div>
-    </div>
-
-    <div class="ended-overlay" id="torrentDirectOverlay" role="dialog" aria-modal="true">
-      <div class="ended-card">
-        <div class="ended-title">&#129522; Stream en modo Torrent Directo</div>
-        <p class="ended-text" id="torrentDirectText">Esta sala comparte solo la informaci&#243;n del torrent (no pasa por t&#250;nel de v&#237;deo). Para verlo sincronizado y con OpenSubtitles necesitas unirte desde Discord en PC con el plugin CinemaCord.</p>
-        <button class="os-pip-btn" id="torrentDirectCopyBtn" type="button" style="display:none">Copiar enlace Magnet</button>
-      </div>
-    </div>
-
-    <div class="sync-bar" id="syncBar">
-      <button class="sync-play" id="syncPlayBtn" type="button" title="Reproducir / Pausar (Espacio)">
-        <svg id="syncIconPlay" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M8 5v14l11-7-11-7Z"/></svg>
-        <svg id="syncIconPause" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z"/></svg>
-      </button>
-      <button class="sync-step" id="syncMinus" type="button" title="Retrasar subtítulos (mantener para acelerar)">−</button>
-      <button class="sync-val" id="syncVal" type="button" title="Restablecer a 0.0s">0.0s</button>
-      <button class="sync-step" id="syncPlus" type="button" title="Adelantar subtítulos (mantener para acelerar)">+</button>
-      <button class="sync-done" id="syncDone" type="button" title="Cerrar modo sincronía (Esc)" aria-label="Cerrar">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-      </button>
-    </div>
-
-    <div class="waiting-card" id="waitingCard">
-      <div class="stremio-loader-brand">
-        <div class="stremio-logo-wrap" id="stremioLogoWrap">
-          <img class="stremio-logo-base" id="stremioLogoBase" alt="" />
-          <img class="stremio-logo-fill" id="stremioLogoFill" alt="" />
-        </div>
-        <div class="stremio-title-wrap" id="stremioTitleWrap">
-          <span class="stremio-title-mask" id="stremioTitleMask">${escapedTitle}</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="center-transport hidden" id="centerTransport">
-      <button class="center-step-btn" id="rwBtn" type="button" title="Retroceder 10s (J / ←)" aria-label="Retroceder 10 segundos">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7" font-weight="700" font-family="system-ui">10</text></svg>
-      </button>
-      <button class="center-play" id="centerPlay" type="button" aria-label="Reproducir / Pausar">
-        <svg id="centerIconPlay" width="34" height="34" viewBox="0 0 24 24" fill="currentColor" style="margin-left:3px"><path d="M8 5v14l11-7-11-7Z"/></svg>
-        <svg id="centerIconPause" width="34" height="34" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z"/></svg>
-      </button>
-      <button class="center-step-btn" id="fwBtn" type="button" title="Adelantar 10s (L / →)" aria-label="Adelantar 10 segundos">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7" font-weight="700" font-family="system-ui">10</text></svg>
-      </button>
-    </div>
-
-    <div class="top-bar" id="topBar">
-      <div class="top-left">
-        <button class="icon-btn" id="topBackBtn" type="button" title="Salir del reproductor">
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-        </button>
-        <div class="movie-title" id="movieTitle">${escapedTitle}</div>
-      </div>
-      <div class="top-right">
-        <button class="viewer-pill" id="viewerCountBtn" type="button" aria-label="Personas conectadas">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-          <span id="viewerCountText">1</span>
-        </button>
-        <button class="icon-btn" id="lockCtrlBtn" type="button" style="display:none" title="Permitir / bloquear controles de invitados"></button>
-        <button class="icon-btn" id="popoutBtn" type="button" title="Sacar PiP fuera de Discord (ventana flotante siempre encima)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-        </button>
-        <button class="icon-btn" id="returnCallBtn" type="button" title="Volver a la vista de la llamada">
-          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
-        </button>
-        <button class="icon-btn" id="closeRoomBtn" type="button" style="display:none" title="Cerrar sala">
-          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-        </button>
-      </div>
-    </div>
-
-    <div class="popover" id="popover"></div>
-
-    <div class="warn-backdrop" id="dlWarnModal" role="dialog" aria-modal="true" aria-labelledby="dlWarnTitle">
-      <div class="warn-card">
-        <div class="warn-title" id="dlWarnTitle">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <span>Aviso antes de descargar</span>
-        </div>
-        <div class="warn-body">
-          La descarga se hace directamente desde tu dispositivo por <strong>red P2P (Magnet)</strong> para no afectar ni cortar el vídeo de la sala.<br><br>
-          • <strong>Fuente externa:</strong> el archivo puede venir de servidores de terceros o webs no verificadas.<br>
-          • <strong>Privacidad y operadora (ISP):</strong> sin protección, tu conexión puede ver que descargas este enlace y algunos operadores bloquean ciertos servidores.<br>
-          • <strong>Consejo fácil:</strong> activa una <strong>VPN gratuita como Cloudflare WARP (1.1.1.1)</strong> o <strong>ProtonVPN</strong> antes de descargar, o configura el <strong>DNS privado de AdGuard</strong> en tu móvil/PC.
-        </div>
-        <div class="warn-guide" id="dlDnsGuide">
-          <div><strong>1. Opción más fácil (VPN gratis que cifra DNS + descarga):</strong><br>Instala <strong>1.1.1.1 (Cloudflare WARP)</strong> o <strong>ProtonVPN</strong> y actívala con un toque antes de abrir el torrent.</div>
-          <div class="warn-guide-row">
-            <a class="warn-chip-btn" href="https://one.one.one.one/" target="_blank" rel="noopener noreferrer">Abrir Cloudflare WARP (1.1.1.1)</a>
-            <a class="warn-chip-btn" href="https://adguard-dns.io/es/public-dns.html" target="_blank" rel="noopener noreferrer">Guía oficial AdGuard DNS</a>
-          </div>
-          <div><strong>2. Cambiar DNS en Android (sin apps):</strong><br>Ajustes → <em>Redes e Internet / Conexiones</em> → <em>DNS privado</em> → <em>Nombre de host del proveedor</em> → pega:</div>
-          <div class="warn-guide-row">
-            <button class="warn-chip-btn" id="copyDnsHostBtn" type="button">Copiar: dns.adguard-dns.com</button>
-          </div>
-          <div><strong>3. DNS IPv4 (Windows / Router / Wi-Fi manual):</strong><br>Primario: <code>94.140.14.14</code> · Secundario: <code>94.140.15.15</code></div>
-          <div class="warn-guide-row">
-            <button class="warn-chip-btn" id="copyDnsIpv4Btn" type="button">Copiar: 94.140.14.14 / 94.140.15.15</button>
-          </div>
-          <div style="opacity:0.7;font-size:0.9em">Nota: ningún navegador permite cambiar el DNS del sistema automáticamente por seguridad; puedes copiarlo aquí en 1 toque.</div>
-        </div>
-        <div class="warn-actions">
-          <button class="warn-btn guide" id="dlWarnGuideBtn" type="button">Guía VPN y DNS</button>
-          <button class="warn-btn cancel" id="dlWarnCancel" type="button">Cancelar</button>
-          <button class="warn-btn confirm" id="dlWarnConfirm" type="button">Entiendo, descargar</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="osc" id="osc">
-      <div class="time-row">
-        <span id="curTime">00:00:00</span>
-        <span id="totalTime">00:00:00</span>
-      </div>
-
-      <div class="seek-wrap" id="seekWrap">
-        <div class="hover-time" id="hoverTime">00:00:00</div>
-        <div class="seek-track">
-          <div class="seek-buf" id="seekBuf"></div>
-          <div class="seek-fill" id="seekFill"></div>
-          <div class="seek-thumb" id="seekThumb"></div>
-        </div>
-      </div>
-
-      <div class="osc-row">
-        <div class="osc-group left">
-          <div class="vol-box">
-            <button class="icon-btn" id="muteBtn" type="button" title="Silenciar (M)"></button>
-            <input class="vol-slider" id="volSlider" type="range" min="0" max="1" step="0.01" value="0.5" title="Volumen" />
-            <span class="vol-pct" id="volPct">50%</span>
-          </div>
-        </div>
-
-        <div class="osc-group right">
-          <button class="icon-btn" id="statsBtn" type="button" title="Estadísticas de red y sala P2P">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
-          </button>
-          <button class="icon-btn" id="speedBtn" type="button" title="Velocidad de reproducción">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
-          </button>
-          <button class="icon-btn" id="aspectBtn" type="button" title="Modo de pantalla (Original / Recortar / Estirar / Zoom)">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10h2v4H8M16 14h-2v-4h2"/></svg>
-          </button>
-          <button class="icon-btn" id="subBtn" type="button" title="Subtítulos y sincronía (C / Z / X)">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm0 14H4V6h16v12ZM6 10h2v2H6v-2Zm0 4h8v2H6v-2Zm10 0h2v2h-2v-2Zm-6-4h8v2h-8v-2Z"/></svg>
-          </button>
-          <button class="icon-btn" id="audioBtn" type="button" title="Pista de audio">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
-          </button>
-          <button class="icon-btn" id="pipBtn" type="button" title="Picture-in-Picture (clic izq. mover · clic der. redimensionar)">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
-          </button>
-          <button class="icon-btn" id="fsBtn" type="button" title="Pantalla completa (F)">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3Zm-2-4h2V7h3V5H5v5Zm12 7h-3v2h5v-5h-2v3ZM14 5v2h3v3h2V5h-5Z"/></svg>
-          </button>
-          <button class="icon-btn" id="moreBtn" type="button" title="Opciones de sala y reproductor">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
-          </button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-<script>
 (() => {
-  const BOOT = ${safeBoot};
+  const BOOT = window.__CINEMACORD_BOOT__;
   const stage = document.getElementById("stage");
   const video = document.getElementById("videoEl");
   const freezeFrame = document.getElementById("freezeFrame");
@@ -1608,6 +9,9 @@ export function renderCinemaPlayerHtml(params: {
   const netHud = document.getElementById("netHud");
   const netHudDot = document.getElementById("netHudDot");
   const netHudText = document.getElementById("netHudText");
+  const joinToastStack = document.getElementById("joinToastStack");
+  const healthDotBtn = document.getElementById("healthDotBtn");
+  const healthDotTip = document.getElementById("healthDotTip");
   const viewersFloat = document.getElementById("viewersFloat");
   const waitingCard = document.getElementById("waitingCard");
   const stremioLogoWrap = document.getElementById("stremioLogoWrap");
@@ -1630,6 +34,11 @@ export function renderCinemaPlayerHtml(params: {
   const closeRoomBtn = document.getElementById("closeRoomBtn");
   const osc = document.getElementById("osc");
   const popover = document.getElementById("popover");
+  const nextEpCard = document.getElementById("nextEpCard");
+  const nextEpBtn = document.getElementById("nextEpBtn");
+  const nextEpKicker = document.getElementById("nextEpKicker");
+  const nextEpLabel = document.getElementById("nextEpLabel");
+  const nextEpDismiss = document.getElementById("nextEpDismiss");
   const dlWarnModal = document.getElementById("dlWarnModal");
   const dlDnsGuide = document.getElementById("dlDnsGuide");
   const dlWarnGuideBtn = document.getElementById("dlWarnGuideBtn");
@@ -1675,13 +84,409 @@ export function renderCinemaPlayerHtml(params: {
 
   const viewerId = "v_" + Math.random().toString(36).slice(2, 10);
   const urlParams = new URLSearchParams(String(window.location.search || ""));
+
+  const PLAYER_I18N = {
+    es: {
+      guest: "Invitado",
+      host: "Host",
+      tunnel: "Túnel",
+      local: "Local",
+      directP2p: "P2P Directo",
+      turnRelay: "Relay TURN",
+      resize: "Redimensionar",
+      connectedViewers: "Personas conectadas",
+      osPipTitle: "Picture-in-Picture activo",
+      osPipText: "Minimiza el navegador o cambia a Discord (sin cerrar esta pestaña) para ver los controles de la llamada debajo.",
+      osPipHint: "Si abriste esto dentro de Discord, toca ⋮ → Abrir en navegador para moverte libremente a la llamada.",
+      osPipExit: "Volver al reproductor",
+      sessionEndedDefault: "El host ha terminado la sesión.",
+      tdTitle: "🧲 Stream en modo Torrent Directo",
+      tdDefaultText: "Esta sala comparte solo la información del torrent (no pasa por túnel de vídeo). Para verlo sincronizado y con OpenSubtitles necesitas unirte desde Discord en PC con el plugin CinemaCord.",
+      tdRoomText: title => "«" + title + "» está en modo Torrent Directo (sin túnel de vídeo). Únete desde Discord PC con el plugin CinemaCord para conectar al torrent y cargar OpenSubtitles sincronizados.",
+      tdCopyBtn: "Copiar enlace Magnet",
+      tdCopiedBtn: "Magnet copiado ✓",
+      tdPrompt: "Copia el enlace Magnet:",
+      syncPlayTitle: "Reproducir / Pausar (Espacio)",
+      syncMinusTitle: "Retrasar subtítulos (mantener para acelerar)",
+      syncValTitle: "Restablecer a 0.0s",
+      syncPlusTitle: "Adelantar subtítulos (mantener para acelerar)",
+      syncDoneTitle: "Cerrar modo sincronía (Esc)",
+      syncDoneAria: "Cerrar",
+      rwTitle: "Retroceder 10s (J / ←)",
+      rwAria: "Retroceder 10 segundos",
+      playPauseAria: "Reproducir / Pausar",
+      fwTitle: "Adelantar 10s (L / →)",
+      fwAria: "Adelantar 10 segundos",
+      topBackTitle: "Salir del reproductor",
+      lockTitleDefault: "Permitir / bloquear controles de invitados",
+      lockAllTitle: "Todos controlan (clic para bloquear)",
+      lockHostOnlyTitle: "Solo tú controlas (clic para permitir a todos)",
+      popoutTitle: "Sacar PiP fuera de Discord (ventana flotante siempre encima)",
+      returnCallTitle: "Volver a la vista de la llamada",
+      joinCallTitle: "Unirse a la llamada",
+      closeRoomTitle: "Cerrar sala",
+      muteTitle: "Silenciar (M)",
+      volTitle: "Volumen",
+      statsTitle: "Estadísticas de red y sala P2P",
+      speedTitle: "Velocidad de reproducción",
+      aspectTitle: "Modo de pantalla (Original / Recortar / Estirar / Zoom)",
+      subTitle: "Subtítulos y sincronía (C / Z / X)",
+      audioTitle: "Pista de audio",
+      pipTitle: "Picture-in-Picture (clic izq. mover · clic der. redimensionar)",
+      pipDockTitle: "Volver a acoplar en Discord",
+      fsTitle: "Pantalla completa (F)",
+      moreTitle: "Opciones de sala y reproductor",
+      dlWarnHeading: "Aviso antes de descargar",
+      dlWarnBodyHtml: 'La descarga se hace directamente desde tu dispositivo por <strong>red P2P (Magnet)</strong> para no afectar ni cortar el vídeo de la sala.<br><br>• <strong>Fuente externa:</strong> el archivo puede venir de servidores de terceros o webs no verificadas.<br>• <strong>Privacidad y operadora (ISP):</strong> sin protección, tu conexión puede ver que descargas este enlace y algunos operadores bloquean ciertos servidores.<br>• <strong>Consejo fácil:</strong> activa una <strong>VPN gratuita como Cloudflare WARP (1.1.1.1)</strong> o <strong>ProtonVPN</strong> antes de descargar, o configura el <strong>DNS privado de AdGuard</strong> en tu móvil/PC.',
+      dlGuideOpen: "Ocultar guía",
+      dlGuideClosed: "Guía VPN y DNS",
+      dlCancel: "Cancelar",
+      dlConfirm: "Entiendo, descargar",
+      dlCopyHostBtn: "Copiar: dns.adguard-dns.com",
+      dlCopyIpv4Btn: "Copiar: 94.140.14.14 / 94.140.15.15",
+      changeName: "Cambiar nombre",
+      changeNamePrompt: "¿Cómo quieres aparecer en la lista de espectadores?",
+      osdAllCanControl: "Todos pueden controlar",
+      osdOnlyYouControl: "Solo tú controlas",
+      osdHostUnlocked: "El host ha desbloqueado los controles",
+      osdHostLocked: "Controles bloqueados por el host",
+      osdVolume: pct => "Volumen: " + pct + "%",
+      osdMuted: "Silenciado",
+      osdSeekingWait: "Saltando de minuto, espera...",
+      osdHostControlled: "Controlado por el anfitrión",
+      osdPlaying: "Reproduciendo",
+      osdPaused: "Pausa",
+      osdSeekingTo: ts => "Saltando a " + ts,
+      osdSeekTimeout: "El salto tardó demasiado (sin respuesta del torrent). Vuelve a intentarlo.",
+      osdSubOffset: v => "Desfase subtítulos: " + v,
+      osdEnableSubFirst: "Activa un subtítulo primero",
+      osdSubOffsetReset: "Desfase restablecido",
+      osdSubOff: "Subtítulos: Desactivados",
+      osdSubLoading: "Cargando subtítulo...",
+      osdSubLabel: v => "Subtítulos: " + v,
+      osdSubLive: " (en vivo)",
+      osdSubLoadFail: "No se pudo cargar el subtítulo",
+      osdSubLoadErr: "Error al cargar subtítulos",
+      osdSubInvalidFile: "Archivo sin subtítulos válidos",
+      osdSubLocalLoaded: n => "Subtítulo local cargado (" + n + " líneas)",
+      osdSubReadErr: "No se pudo leer el archivo de subtítulos",
+      subLocalLangName: "Subida local",
+      subColLangs: "Idiomas",
+      subColVariants: "Variantes",
+      subColSettings: "Ajustes",
+      subSelectPrompt: "Selecciona un idioma para ver sus pistas.",
+      subNoneFound: "No se encontraron subtítulos.",
+      subAddLocal: "+ Cargar .srt / .ass",
+      subDelay: "Desfase",
+      subSize: "Tamaño",
+      subVertPos: "Posición vertical",
+      subSyncVideo: "Sincronizar en vídeo",
+      audioHeader: "Pista de audio",
+      audioSingle: "Pista principal (Única)",
+      audioTrackN: n => "Pista " + n,
+      osdAudio: l => "Audio: " + l,
+      osdSwitchingAudio: l => "Cambiando audio: " + l,
+      osdDirectAudio: "Reproducción directa usa pista principal",
+      speedHeader: "Velocidad",
+      osdSpeed: r => "Velocidad: " + r + "x",
+      osdScreen: n => "Pantalla: " + n,
+      osdPipHint: "PiP: arrastra para mover · esquinas para redimensionar",
+      osdAutoPipBlocked: "Tu navegador bloqueó PiP automático · usa el icono PiP",
+      statsHeading: "Conexión y Red P2P",
+      statsRoute: "Conexión",
+      statsPeers: "Peers P2P",
+      statsSaved: "Ahorrado P2P",
+      statsBuf: "Búfer",
+      statsTraffic: "Tráfico",
+      statsStream: "Stream",
+      copyLink: "Copiar enlace",
+      copiedBang: "¡Copiado!",
+      resync: "Re-sincronizar",
+      osdSyncedRoom: "Sincronizado con la sala",
+      hudOn: "HUD red: ON",
+      hudOff: "HUD red: OFF",
+      osdDnsCopied: "DNS copiado: dns.adguard-dns.com",
+      osdDns4Copied: "DNS IPv4 copiados: 94.140.14.14 y 94.140.15.15",
+      osdMagnetCopied: "Magnet abierto y copiado · 0% impacto en la sala",
+      moreHeader: "Sala y Descarga",
+      moreResync: "Re-sincronizar vídeo",
+      osdSynced: "Sincronizado",
+      moreDownload: "Descargar archivo (Magnet P2P)",
+      moreZeroImpact: "Sin impacto",
+      moreSpeed: "Velocidad",
+      moreScreen: "Modo de pantalla",
+      moreStats: "Estadísticas y Red P2P",
+      moreWatching: n => n + " viendo",
+      moreHostHeader: "Anfitrión",
+      moreP2pOn: "P2P WebRTC Swarm: Activo",
+      moreP2pOff: "P2P WebRTC Swarm: Desactivado",
+      osdP2pOn: "P2P activado",
+      osdP2pOff: "P2P desactivado",
+      loadingBuf: "Cargando búfer...",
+      loadingBufAhead: s => "Cargando búfer" + s + "...",
+      barrierReady: (r, tot) => "Búfer listo · sincronizando espectadores (" + r + "/" + tot + ")...",
+      barrierSeeking: (ts, mb, sec) => "Saltando a " + ts + " · cargando búfer" + mb + sec,
+      barrierSyncing: (r, tot) => "Sincronizando espectadores (" + r + "/" + tot + ")...",
+      barrierSeekingInit: ts => "Saltando a " + ts + " · cargando búfer...",
+      connectingPlayback: "Conectando reproducción...",
+      loadingFrame: "Cargando fotograma...",
+      loadingSegments: "Cargando primeros segmentos...",
+      osdClickSound: pct => "Haz clic en el vídeo para activar el sonido al " + pct + "%",
+      displayModes: ["Original", "Recortar (Llenar)", "Estirar", "Zoom 125%", "Cine 21:9"],
+      nextEpKicker: "Siguiente episodio",
+      nextEpLoading: "Cargando siguiente episodio...",
+      nextEpOpeningStremio: "Abriendo siguiente episodio en Stremio...",
+      nextEpDismissTitle: "Ocultar",
+      nextEpErr: "No se pudo cambiar al siguiente episodio",
+      healthTorrentNoPeers: "Torrent sin peers disponibles",
+      healthTorrentSlow: (peers, mbps) => "Torrent lento (" + peers + " peers · " + mbps + " MB/s)",
+      healthTunnelCrowded: n => "Muchos usuarios en túnel (" + n + ")",
+      healthBufferLow: "Búfer bajo · cargando",
+      healthStalling: "Transmisión inestable · reconectando"
+    },
+    en: {
+      guest: "Guest",
+      host: "Host",
+      tunnel: "Tunnel",
+      local: "Local",
+      directP2p: "Direct P2P",
+      turnRelay: "TURN Relay",
+      resize: "Resize",
+      connectedViewers: "Connected viewers",
+      osPipTitle: "Picture-in-Picture active",
+      osPipText: "Minimize the browser or switch back to Discord (without closing this tab) to see call controls underneath.",
+      osPipHint: "If you opened this inside Discord, tap ⋮ → Open in browser to move freely back to the call.",
+      osPipExit: "Return to player",
+      sessionEndedDefault: "The host has ended the session.",
+      tdTitle: "🧲 Direct Torrent Stream Mode",
+      tdDefaultText: "This room shares torrent metadata only (no video tunnel). To watch synced with OpenSubtitles, join from Discord desktop with the CinemaCord plugin.",
+      tdRoomText: title => "“" + title + "” is in Direct Torrent mode (no video tunnel). Join from Discord PC with the CinemaCord plugin to connect to the torrent and load synced OpenSubtitles.",
+      tdCopyBtn: "Copy Magnet link",
+      tdCopiedBtn: "Magnet copied ✓",
+      tdPrompt: "Copy the Magnet link:",
+      syncPlayTitle: "Play / Pause (Space)",
+      syncMinusTitle: "Delay subtitles (hold to speed up)",
+      syncValTitle: "Reset to 0.0s",
+      syncPlusTitle: "Advance subtitles (hold to speed up)",
+      syncDoneTitle: "Close sync mode (Esc)",
+      syncDoneAria: "Close",
+      rwTitle: "Rewind 10s (J / ←)",
+      rwAria: "Rewind 10 seconds",
+      playPauseAria: "Play / Pause",
+      fwTitle: "Forward 10s (L / →)",
+      fwAria: "Forward 10 seconds",
+      topBackTitle: "Exit player",
+      lockTitleDefault: "Allow / lock guest controls",
+      lockAllTitle: "Everyone can control (click to lock)",
+      lockHostOnlyTitle: "Only you can control (click to allow everyone)",
+      popoutTitle: "Pop out PiP outside Discord (always-on-top floating window)",
+      returnCallTitle: "Return to call view",
+      joinCallTitle: "Join voice call",
+      closeRoomTitle: "Close room",
+      muteTitle: "Mute (M)",
+      volTitle: "Volume",
+      statsTitle: "Network & P2P room stats",
+      speedTitle: "Playback speed",
+      aspectTitle: "Screen mode (Original / Crop / Stretch / Zoom)",
+      subTitle: "Subtitles & sync (C / Z / X)",
+      audioTitle: "Audio track",
+      pipTitle: "Picture-in-Picture (left-drag to move · right-drag to resize)",
+      pipDockTitle: "Dock back into Discord",
+      fsTitle: "Fullscreen (F)",
+      moreTitle: "Room & player options",
+      dlWarnHeading: "Notice before downloading",
+      dlWarnBodyHtml: 'The download runs directly on your device over <strong>P2P (Magnet)</strong> so it will not interrupt or slow down the room stream.<br><br>• <strong>External source:</strong> the file may come from third-party peers or unverified trackers.<br>• <strong>Privacy & ISP:</strong> without protection, your ISP may see the download and some carriers block certain trackers.<br>• <strong>Quick tip:</strong> turn on a free VPN like <strong>Cloudflare WARP (1.1.1.1)</strong> or <strong>ProtonVPN</strong> before downloading, or configure <strong>AdGuard Private DNS</strong>.',
+      dlGuideOpen: "Hide guide",
+      dlGuideClosed: "VPN & DNS Guide",
+      dlCancel: "Cancel",
+      dlConfirm: "I understand, download",
+      dlCopyHostBtn: "Copy: dns.adguard-dns.com",
+      dlCopyIpv4Btn: "Copy: 94.140.14.14 / 94.140.15.15",
+      changeName: "Change name",
+      changeNamePrompt: "How would you like to appear in the viewers list?",
+      osdAllCanControl: "Everyone can control",
+      osdOnlyYouControl: "Only you can control",
+      osdHostUnlocked: "Host unlocked playback controls",
+      osdHostLocked: "Controls locked by host",
+      osdVolume: pct => "Volume: " + pct + "%",
+      osdMuted: "Muted",
+      osdSeekingWait: "Seeking, please wait...",
+      osdHostControlled: "Controlled by host",
+      osdPlaying: "Playing",
+      osdPaused: "Paused",
+      osdSeekingTo: ts => "Seeking to " + ts,
+      osdSeekTimeout: "Seek timed out (no torrent response). Please try again.",
+      osdSubOffset: v => "Subtitle delay: " + v,
+      osdEnableSubFirst: "Enable a subtitle track first",
+      osdSubOffsetReset: "Delay reset",
+      osdSubOff: "Subtitles: Off",
+      osdSubLoading: "Loading subtitles...",
+      osdSubLabel: v => "Subtitles: " + v,
+      osdSubLive: " (live)",
+      osdSubLoadFail: "Could not load subtitle track",
+      osdSubLoadErr: "Error loading subtitles",
+      osdSubInvalidFile: "File has no valid subtitles",
+      osdSubLocalLoaded: n => "Local subtitles loaded (" + n + " cues)",
+      osdSubReadErr: "Could not read subtitle file",
+      subLocalLangName: "Local upload",
+      subColLangs: "Subtitles Languages",
+      subColVariants: "Subtitles Variants",
+      subColSettings: "Subtitles Settings",
+      subSelectPrompt: "Select a language to view its tracks.",
+      subNoneFound: "No subtitles found.",
+      subAddLocal: "+ Load .srt / .ass",
+      subDelay: "Delay",
+      subSize: "Size",
+      subVertPos: "Vertical Position",
+      subSyncVideo: "Sync on video",
+      audioHeader: "Audio track",
+      audioSingle: "Main track (Only)",
+      audioTrackN: n => "Track " + n,
+      osdAudio: l => "Audio: " + l,
+      osdSwitchingAudio: l => "Switching audio: " + l,
+      osdDirectAudio: "Direct playback uses the main track",
+      speedHeader: "Speed",
+      osdSpeed: r => "Speed: " + r + "x",
+      osdScreen: n => "Screen: " + n,
+      osdPipHint: "PiP: drag to move · corners to resize",
+      osdAutoPipBlocked: "Browser blocked auto PiP · click the PiP button",
+      statsHeading: "Connection & P2P Network",
+      statsRoute: "Connection",
+      statsPeers: "P2P Peers",
+      statsSaved: "P2P Saved",
+      statsBuf: "Buffer",
+      statsTraffic: "Traffic",
+      statsStream: "Stream",
+      copyLink: "Copy link",
+      copiedBang: "Copied!",
+      resync: "Re-sync",
+      osdSyncedRoom: "Synced with room",
+      hudOn: "Net HUD: ON",
+      hudOff: "Net HUD: OFF",
+      osdDnsCopied: "DNS copied: dns.adguard-dns.com",
+      osdDns4Copied: "IPv4 DNS copied: 94.140.14.14 and 94.140.15.15",
+      osdMagnetCopied: "Magnet opened & copied · 0% impact on room",
+      moreHeader: "Room & Download",
+      moreResync: "Re-sync video",
+      osdSynced: "Synced",
+      moreDownload: "Download file (P2P Magnet)",
+      moreZeroImpact: "Zero impact",
+      moreSpeed: "Speed",
+      moreScreen: "Screen mode",
+      moreStats: "Network & P2P stats",
+      moreWatching: n => n + " watching",
+      moreHostHeader: "Host",
+      moreP2pOn: "P2P WebRTC Swarm: Active",
+      moreP2pOff: "P2P WebRTC Swarm: Off",
+      osdP2pOn: "P2P enabled",
+      osdP2pOff: "P2P disabled",
+      loadingBuf: "Buffering...",
+      loadingBufAhead: s => "Buffering" + s + "...",
+      barrierReady: (r, tot) => "Buffer ready · syncing viewers (" + r + "/" + tot + ")...",
+      barrierSeeking: (ts, mb, sec) => "Seeking to " + ts + " · buffering" + mb + sec,
+      barrierSyncing: (r, tot) => "Syncing viewers (" + r + "/" + tot + ")...",
+      barrierSeekingInit: ts => "Seeking to " + ts + " · buffering...",
+      connectingPlayback: "Connecting playback...",
+      loadingFrame: "Loading frame...",
+      loadingSegments: "Loading initial segments...",
+      osdClickSound: pct => "Click the video to unmute at " + pct + "%",
+      displayModes: ["Original", "Crop (Fill)", "Stretch", "Zoom 125%", "Cinema 21:9"],
+      nextEpKicker: "Next episode",
+      nextEpLoading: "Loading next episode...",
+      nextEpOpeningStremio: "Opening next episode in Stremio...",
+      nextEpDismissTitle: "Dismiss",
+      nextEpErr: "Could not switch to the next episode",
+      healthTorrentNoPeers: "Torrent has no peers",
+      healthTorrentSlow: (peers, mbps) => "Slow torrent (" + peers + " peers · " + mbps + " MB/s)",
+      healthTunnelCrowded: n => "Many viewers on tunnel (" + n + ")",
+      healthBufferLow: "Low buffer · loading",
+      healthStalling: "Unstable stream · reconnecting"
+    }
+  };
+
+  function resolveInitialUiLang() {
+    const q = (urlParams.get("lang") || "").trim().toLowerCase();
+    if (q === "en" || q === "es") {
+      try { localStorage.setItem("cc_ui_lang", q); } catch {}
+      return q;
+    }
+    try {
+      const saved = (localStorage.getItem("cc_ui_lang") || "").trim().toLowerCase();
+      if (saved === "en" || saved === "es") return saved;
+    } catch {}
+    const nav = String(navigator.language || "es").toLowerCase();
+    return nav.startsWith("es") ? "es" : "en";
+  }
+
+  let uiLang = resolveInitialUiLang();
+  const L = () => PLAYER_I18N[uiLang] || PLAYER_I18N.es;
+
+  function applyPlayerStaticLocale() {
+    const t = L();
+    document.documentElement.lang = uiLang;
+    if (viewersFloat) viewersFloat.setAttribute("aria-label", t.connectedViewers);
+    document.querySelectorAll(".popout-handle").forEach(el => { el.title = t.resize; });
+    const setTxt = (sel, txt) => { const el = document.querySelector(sel); if (el) el.textContent = txt; };
+    setTxt("#osPipNotice .os-pip-title", t.osPipTitle);
+    setTxt("#osPipNotice .os-pip-text", t.osPipText);
+    setTxt("#osPipNotice .os-pip-hint", t.osPipHint);
+    setTxt("#osPipExitBtn", t.osPipExit);
+    setTxt("#sessionEndedText", t.sessionEndedDefault);
+    setTxt("#torrentDirectOverlay .ended-title", t.tdTitle);
+    setTxt("#torrentDirectText", t.tdDefaultText);
+    setTxt("#torrentDirectCopyBtn", t.tdCopyBtn);
+    if (syncPlayBtn) syncPlayBtn.title = t.syncPlayTitle;
+    if (syncMinus) syncMinus.title = t.syncMinusTitle;
+    if (syncVal) syncVal.title = t.syncValTitle;
+    if (syncPlus) syncPlus.title = t.syncPlusTitle;
+    if (syncDone) { syncDone.title = t.syncDoneTitle; syncDone.setAttribute("aria-label", t.syncDoneAria); }
+    if (rwBtn) { rwBtn.title = t.rwTitle; rwBtn.setAttribute("aria-label", t.rwAria); }
+    if (centerPlay) centerPlay.setAttribute("aria-label", t.playPauseAria);
+    if (fwBtn) { fwBtn.title = t.fwTitle; fwBtn.setAttribute("aria-label", t.fwAria); }
+    if (topBackBtn) topBackBtn.title = t.topBackTitle;
+    if (viewerCountBtn) viewerCountBtn.setAttribute("aria-label", t.connectedViewers);
+    if (lockCtrlBtn) lockCtrlBtn.title = t.lockTitleDefault;
+    if (popoutBtn) popoutBtn.title = t.popoutTitle;
+    if (returnCallBtn) returnCallBtn.title = t.returnCallTitle;
+    if (closeRoomBtn) closeRoomBtn.title = t.closeRoomTitle;
+    if (muteBtn) muteBtn.title = t.muteTitle;
+    if (volSlider) volSlider.title = t.volTitle;
+    if (statsBtn) statsBtn.title = t.statsTitle;
+    if (speedBtn) speedBtn.title = t.speedTitle;
+    if (aspectBtn) aspectBtn.title = t.aspectTitle;
+    if (subBtn) subBtn.title = t.subTitle;
+    if (audioBtn) audioBtn.title = t.audioTitle;
+    if (pipBtn) pipBtn.title = isPopoutWindow ? t.pipDockTitle : t.pipTitle;
+    if (fsBtn) fsBtn.title = t.fsTitle;
+    if (moreBtn) moreBtn.title = t.moreTitle;
+    setTxt("#dlWarnTitle span", t.dlWarnHeading);
+    const dlBody = document.querySelector("#dlWarnModal .warn-body");
+    if (dlBody) dlBody.innerHTML = t.dlWarnBodyHtml;
+    if (dlWarnGuideBtn) dlWarnGuideBtn.textContent = dlDnsGuide && dlDnsGuide.classList.contains("open") ? t.dlGuideOpen : t.dlGuideClosed;
+    if (dlWarnCancel) dlWarnCancel.textContent = t.dlCancel;
+    if (dlWarnConfirm) dlWarnConfirm.textContent = t.dlConfirm;
+    if (copyDnsHostBtn) copyDnsHostBtn.textContent = t.dlCopyHostBtn;
+    if (copyDnsIpv4Btn) copyDnsIpv4Btn.textContent = t.dlCopyIpv4Btn;
+    if (nextEpKicker) nextEpKicker.textContent = t.nextEpKicker;
+    if (nextEpDismiss) {
+      nextEpDismiss.title = t.nextEpDismissTitle;
+      nextEpDismiss.setAttribute("aria-label", t.nextEpDismissTitle);
+    }
+    if (netHudText && (!netHudText.textContent || netHudText.textContent === "Túnel" || netHudText.textContent === "Tunnel")) {
+      netHudText.textContent = t.tunnel;
+    }
+    for (let i = 0; i < DISPLAY_MODES.length; i++) {
+      if (t.displayModes[i]) DISPLAY_MODES[i].name = t.displayModes[i];
+    }
+  }
+
   let initialViewerName = (urlParams.get("vn") || "").trim().slice(0, 42);
   const initialViewerAvatar = (urlParams.get("va") || "").trim().slice(0, 260);
   if (!initialViewerName) {
     try { initialViewerName = (localStorage.getItem("cc_viewer_name") || "").trim().slice(0, 42); } catch {}
   }
   if (!initialViewerName) {
-    initialViewerName = BOOT.isHost ? ((BOOT.snapshot && BOOT.snapshot.hostName) || "Host") : "Invitado";
+    initialViewerName = BOOT.isHost ? ((BOOT.snapshot && BOOT.snapshot.hostName) || L().host) : L().guest;
   }
 
   const state = {
@@ -1721,6 +526,10 @@ export function renderCinemaPlayerHtml(params: {
     inPip: isPopoutWindow,
     isMaximized: false,
     hostCompactTile: false,
+    hostSoloInCall: false,
+    nextEpDismissedId: "",
+    nextEpLoading: false,
+    lastMediaId: (BOOT.snapshot && BOOT.snapshot.media && BOOT.snapshot.media.id) || "",
     suppressNextVideoClick: false,
     suppressClickUntilMs: 0,
     lastReportedAspectRatio: 0,
@@ -1766,11 +575,17 @@ export function renderCinemaPlayerHtml(params: {
     showNetworkHud: false,
     customTurnConfig: null,
     netRouteKind: "tunnel",
-    netRouteLabel: "Túnel",
+    netRouteLabel: L().tunnel,
     netRttMs: null,
     netFps: 0,
     lastFrameCount: 0,
-    lastFrameSampleAt: 0
+    lastFrameSampleAt: 0,
+    lastStallStartLoadAtMs: 0,
+    lastAutoReanchorAtMs: 0,
+    lastBufferingTickAtMs: 0,
+    consecutiveFragErrors: 0,
+    lastServerHealth: null,
+    recentJoinToasts: new Map()
   };
 
   try {
@@ -1782,12 +597,13 @@ export function renderCinemaPlayerHtml(params: {
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const DISPLAY_MODES = [
-    { name: "Original", fit: "contain", scale: 1 },
-    { name: "Recortar (Llenar)", fit: "cover", scale: 1 },
-    { name: "Estirar", fit: "fill", scale: 1 },
-    { name: "Zoom 125%", fit: "contain", scale: 1.25 },
-    { name: "Cine 21:9", fit: "contain", scale: 1.33 }
+    { name: L().displayModes[0], fit: "contain", scale: 1 },
+    { name: L().displayModes[1], fit: "cover", scale: 1 },
+    { name: L().displayModes[2], fit: "fill", scale: 1 },
+    { name: L().displayModes[3], fit: "contain", scale: 1.25 },
+    { name: L().displayModes[4], fit: "contain", scale: 1.33 }
   ];
+  applyPlayerStaticLocale();
 
   // Restore last saved volume (from Discord host query param or localStorage), defaulting to 50%
   let desiredVolume = 0.5;
@@ -1986,11 +802,16 @@ export function renderCinemaPlayerHtml(params: {
     }
   }
 
-  function showWaitingOverlay(_text, pct) {
+  function showWaitingOverlay(_text, pct, resetPct) {
+    const alreadyVisible = waitingCard.style.display === "flex";
     captureFreezeFrame();
     syncLoadingBrand();
     if (typeof pct === "number" && Number.isFinite(pct)) {
-      state.loadPct = Math.max(4, Math.min(100, pct));
+      const clamped = Math.max(4, Math.min(100, pct));
+      // Never snap the loading bar backwards while already visible unless explicitly starting a new seek/epoch
+      state.loadPct = (alreadyVisible && !resetPct)
+        ? Math.max(state.loadPct || 4, clamped)
+        : clamped;
       waitingCard.style.setProperty("--load-pct", state.loadPct.toFixed(1) + "%");
     }
     waitingCard.style.display = "flex";
@@ -2019,6 +840,103 @@ export function renderCinemaPlayerHtml(params: {
     osdPill.classList.add("visible");
     if (osdTimer) clearTimeout(osdTimer);
     osdTimer = setTimeout(() => { osdPill.classList.remove("visible"); }, ms || 1400);
+  }
+
+  function showHostJoinToast(info) {
+    if (!state.isHost || !joinToastStack || !info) return;
+    const pid = String(info.viewerId || "");
+    if (!pid || pid === state.viewerId || info.isHost) return;
+    const now = Date.now();
+    const prevAt = state.recentJoinToasts.get(pid) || 0;
+    if (now - prevAt < 15000) return;
+    state.recentJoinToasts.set(pid, now);
+    if (state.recentJoinToasts.size > 40) {
+      for (const [k, ts] of state.recentJoinToasts) {
+        if (now - ts > 30000) state.recentJoinToasts.delete(k);
+      }
+    }
+
+    const name = String(info.name || L().guest).trim() || L().guest;
+    const avatarUrl = typeof info.avatar === "string" && /^https?:\/\//i.test(info.avatar) ? info.avatar : "";
+
+    const toast = document.createElement("div");
+    toast.className = "join-toast";
+
+    if (avatarUrl) {
+      const img = document.createElement("img");
+      img.className = "join-toast-avatar";
+      img.src = avatarUrl;
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      img.onerror = () => {
+        const fb = document.createElement("span");
+        fb.className = "join-toast-fallback";
+        fb.textContent = name.charAt(0).toUpperCase() || "?";
+        img.replaceWith(fb);
+      };
+      toast.appendChild(img);
+    } else {
+      const fb = document.createElement("span");
+      fb.className = "join-toast-fallback";
+      fb.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+      toast.appendChild(fb);
+    }
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "join-toast-name";
+    nameEl.textContent = name;
+
+    const verbEl = document.createElement("span");
+    verbEl.className = "join-toast-verb";
+    verbEl.textContent = "joined";
+
+    toast.append(nameEl, verbEl);
+    while (joinToastStack.children.length >= 4) {
+      joinToastStack.firstElementChild?.remove();
+    }
+    joinToastStack.appendChild(toast);
+    requestAnimationFrame(() => toast.classList.add("visible"));
+
+    setTimeout(() => {
+      toast.classList.remove("visible");
+      setTimeout(() => { try { toast.remove(); } catch {} }, 280);
+    }, 4200);
+  }
+
+  function updateStreamHealthUI(serverHealth) {
+    if (serverHealth && typeof serverHealth === "object") {
+      state.lastServerHealth = serverHealth;
+    }
+    const h = state.lastServerHealth;
+    const t = L();
+    let isBad = false;
+    let tip = "";
+
+    if (h && h.status === "bad") {
+      isBad = true;
+      if (h.reason === "torrent_no_peers") {
+        tip = t.healthTorrentNoPeers;
+      } else if (h.reason === "torrent_slow") {
+        const mbps = ((Number(h.torrentSpeedBps || 0)) / (1024 * 1024)).toFixed(1);
+        tip = t.healthTorrentSlow(Number(h.torrentPeers || 0), mbps);
+      } else if (h.reason === "tunnel_crowded") {
+        tip = t.healthTunnelCrowded(Number(h.tunnelViewers || 0));
+      } else {
+        tip = t.healthBufferLow;
+      }
+    } else if (
+      state.rebuffering &&
+      state.rebufferingStartedAtMs > 0 &&
+      (Date.now() - state.rebufferingStartedAtMs) >= 2500 &&
+      !(state.snapshot && state.snapshot.paused)
+    ) {
+      isBad = true;
+      tip = t.healthStalling;
+    }
+
+    stage.classList.toggle("health-bad", isBad);
+    if (healthDotTip) healthDotTip.textContent = tip;
+    if (healthDotBtn) healthDotBtn.title = tip;
   }
 
   function fmtTime(sec) {
@@ -2173,7 +1091,7 @@ export function renderCinemaPlayerHtml(params: {
     if (centerTransport) centerTransport.classList.add("hidden");
     osPipStage?.classList.remove("os-pip-active");
     if (sessionEndedText) {
-      sessionEndedText.textContent = reason || "El host ha terminado la sesión.";
+      sessionEndedText.textContent = reason || L().sessionEndedDefault;
     }
     if (sessionEndedOverlay) {
       sessionEndedOverlay.classList.add("open");
@@ -2231,13 +1149,13 @@ export function renderCinemaPlayerHtml(params: {
 
       const nm = document.createElement("span");
       nm.className = "viewer-float-name";
-      nm.textContent = String((v && v.name) || "Invitado");
+      nm.textContent = String((v && v.name) || L().guest);
       row.appendChild(nm);
 
       if (v && v.isHost) {
         const tag = document.createElement("span");
         tag.className = "viewer-float-tag";
-        tag.textContent = "Host";
+        tag.textContent = L().host;
         row.appendChild(tag);
       }
 
@@ -2267,10 +1185,10 @@ export function renderCinemaPlayerHtml(params: {
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "viewer-float-edit";
-      editBtn.textContent = "Cambiar nombre";
+      editBtn.textContent = L().changeName;
       editBtn.onclick = async ev => {
         ev.stopPropagation();
-        const nextName = window.prompt("¿Cómo quieres aparecer en la lista de espectadores?", state.viewerName || "Invitado");
+        const nextName = window.prompt(L().changeNamePrompt, state.viewerName || L().guest);
         if (!nextName || !nextName.trim()) return;
         const clean = nextName.trim().slice(0, 42);
         state.viewerName = clean;
@@ -2352,7 +1270,7 @@ export function renderCinemaPlayerHtml(params: {
       e.stopPropagation();
       const next = !(state.snapshot && state.snapshot.allowAllControl);
       await sendRoomAction("toggle_control", { allowAllControl: next });
-      showOsd(next ? "Todos pueden controlar" : "Solo tú controlas", 1500);
+      showOsd(next ? L().osdAllCanControl : L().osdOnlyYouControl, 1500);
     };
   }
 
@@ -2370,7 +1288,7 @@ export function renderCinemaPlayerHtml(params: {
       viewerCountText.textContent = String(Math.max(1, Number((state.snapshot && state.snapshot.viewers) || 1)));
     }
     if (notifyGuest && !state.isHost && allowedAll !== state.lastAllowedAllCtrl) {
-      showOsd(allowedAll ? "El host ha desbloqueado los controles" : "Controles bloqueados por el host", 2000);
+      showOsd(allowedAll ? L().osdHostUnlocked : L().osdHostLocked, 2000);
     }
     state.lastAllowedAllCtrl = allowedAll;
 
@@ -2378,7 +1296,7 @@ export function renderCinemaPlayerHtml(params: {
       lockCtrlBtn.innerHTML = allowedAll
         ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
         : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
-      lockCtrlBtn.title = allowedAll ? "Todos controlan (clic para bloquear)" : "Solo tú controlas (clic para permitir a todos)";
+      lockCtrlBtn.title = allowedAll ? L().lockAllTitle : L().lockHostOnlyTitle;
     }
   }
 
@@ -2408,7 +1326,7 @@ export function renderCinemaPlayerHtml(params: {
     video.volume = targetVol;
     video.muted = false;
     syncVolumeUI();
-    showOsd("Volumen: " + Math.round(targetVol * 100) + "%", 1000);
+    showOsd(L().osdVolume(Math.round(targetVol * 100)), 1000);
     return true;
   }
 
@@ -2437,7 +1355,7 @@ export function renderCinemaPlayerHtml(params: {
       persistVolume(desiredVolume);
     }
     syncVolumeUI();
-    showOsd(video.muted ? "Silenciado" : ("Volumen: " + Math.round(video.volume * 100) + "%"), 900);
+    showOsd(video.muted ? L().osdMuted : L().osdVolume(Math.round(video.volume * 100)), 900);
   };
 
   volSlider.oninput = () => {
@@ -2488,6 +1406,116 @@ export function renderCinemaPlayerHtml(params: {
     } catch {}
     const bufPct = dur > 0 ? Math.max(pct, Math.min(100, (maxBufEnd / dur) * 100)) : 0;
     seekBuf.style.width = bufPct.toFixed(3) + "%";
+    updateNextEpisodePrompt(abs, dur);
+  }
+
+  function updateNextEpisodePrompt(absOverride, durOverride) {
+    if (!nextEpCard || !nextEpBtn) return;
+    const snap = state.snapshot;
+    const media = snap && snap.media;
+    const nextEp = media && media.nextEpisode;
+    const curMediaId = (media && media.id) || "";
+    if (!state.isHost || state.sessionEnded || !nextEp || !curMediaId || state.nextEpDismissedId === curMediaId) {
+      nextEpCard.classList.remove("visible");
+      return;
+    }
+    const dur = durOverride !== undefined ? durOverride : getTotalDuration();
+    const abs = absOverride !== undefined ? absOverride : currentAbsTime();
+    const edSec = snap && snap.hls && Number(snap.hls.endingStartSec);
+    let triggerSec = null;
+    if (Number.isFinite(edSec) && edSec > 0) {
+      triggerSec = edSec;
+    } else if (dur > 60) {
+      triggerSec = dur - 30;
+    }
+    const nearEnded = Boolean(video.ended && isNearRealEof(video.currentTime || 0, 0));
+    const shouldShow = Boolean(
+      !isBarrierLocked() &&
+      waitingCard.style.display !== "flex" &&
+      ((triggerSec !== null && abs >= triggerSec) || nearEnded)
+    );
+    if (shouldShow) {
+      const epText = nextEp.title ? (nextEp.label + " · " + nextEp.title) : nextEp.label;
+      if (nextEpKicker) nextEpKicker.textContent = state.nextEpLoading ? L().nextEpLoading : L().nextEpKicker;
+      if (nextEpLabel) nextEpLabel.textContent = epText;
+      nextEpBtn.disabled = state.nextEpLoading;
+      nextEpCard.classList.add("visible");
+    } else if (!state.nextEpLoading) {
+      nextEpCard.classList.remove("visible");
+    }
+  }
+
+  async function triggerNextEpisodeAction() {
+    if (!state.isHost || state.nextEpLoading || state.sessionEnded) return;
+    const snap = state.snapshot;
+    const tok = snap && snap.token;
+    const nextEp = snap && snap.media && snap.media.nextEpisode;
+    if (!tok || !nextEp) return;
+
+    state.nextEpLoading = true;
+    if (nextEpBtn) nextEpBtn.disabled = true;
+    if (nextEpKicker) nextEpKicker.textContent = L().nextEpLoading;
+
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (state.hostSecret) headers["X-Host-Secret"] = state.hostSecret;
+      const resp = await fetch("/api/room/" + encodeURIComponent(tok) + "/action", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "next_episode", hostSecret: state.hostSecret })
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data || !data.ok) {
+        if (nextEp.stremioUrl && BOOT.embed) {
+          showOsd(L().nextEpOpeningStremio, 2000);
+          try { window.parent?.postMessage({ type: "CINEMACORD_PLAYER_CMD", cmd: "openStremioNext", url: nextEp.stremioUrl }, "*"); } catch {}
+        } else {
+          showOsd((data && data.error) || L().nextEpErr, 2400);
+        }
+        return;
+      }
+      if (data.mode === "open_stremio") {
+        const targetUrl = data.stremioUrl || nextEp.stremioUrl || "https://web.stremio.com/";
+        showOsd(L().nextEpOpeningStremio, 2200);
+        if (BOOT.embed) {
+          try { window.parent?.postMessage({ type: "CINEMACORD_PLAYER_CMD", cmd: "openStremioNext", url: targetUrl }, "*"); } catch {}
+        } else {
+          try { window.open(targetUrl, "_blank"); } catch {}
+        }
+        nextEpCard?.classList.remove("visible");
+        return;
+      }
+      if (data.snapshot && data.snapshot.token) {
+        nextEpCard?.classList.remove("visible");
+        applySyncedSnapshot(data.snapshot, true);
+      }
+    } catch {
+      if (nextEp.stremioUrl && BOOT.embed) {
+        showOsd(L().nextEpOpeningStremio, 2000);
+        try { window.parent?.postMessage({ type: "CINEMACORD_PLAYER_CMD", cmd: "openStremioNext", url: nextEp.stremioUrl }, "*"); } catch {}
+      } else {
+        showOsd(L().nextEpErr, 2400);
+      }
+    } finally {
+      state.nextEpLoading = false;
+      if (nextEpBtn) nextEpBtn.disabled = false;
+      if (nextEpKicker) nextEpKicker.textContent = L().nextEpKicker;
+    }
+  }
+
+  if (nextEpBtn) {
+    nextEpBtn.onclick = e => {
+      e.stopPropagation();
+      void triggerNextEpisodeAction();
+    };
+  }
+  if (nextEpDismiss) {
+    nextEpDismiss.onclick = e => {
+      e.stopPropagation();
+      const curId = (state.snapshot && state.snapshot.media && state.snapshot.media.id) || "";
+      state.nextEpDismissedId = curId;
+      nextEpCard?.classList.remove("visible");
+    };
   }
 
   // Room Control Actions
@@ -2513,6 +1541,11 @@ export function renderCinemaPlayerHtml(params: {
       // Ignore superseded seek responses so old slow seeks never override newer ones
       if (seekSeq !== null && seekSeq !== state.seekRequestSeq) return null;
       const nextSnap = (data && data.token) ? data : (data && data.snapshot ? data.snapshot : null);
+      if (action === "seek") {
+        // Clear pendingSeekTarget BEFORE applySyncedSnapshot so in-buffer seeks (same epoch)
+        // never hit the pendingSeekTarget early-return inside syncVideoToSnapshot(true)!
+        state.pendingSeekTarget = null;
+      }
       if (nextSnap) {
         applySyncedSnapshot(nextSnap, action === "seek");
       }
@@ -2525,21 +1558,21 @@ export function renderCinemaPlayerHtml(params: {
   async function togglePlayAction() {
     if (state.sessionEnded) return;
     if (isSeekInProgress() || waitingCard.style.display === "flex" || stage.classList.contains("loading-active")) {
-      showOsd("Saltando de minuto, espera...", 1000);
+      showOsd(L().osdSeekingWait, 1000);
       return;
     }
     if (!canControl()) {
-      showOsd("Controlado por el anfitrión", 1400);
+      showOsd(L().osdHostControlled, 1400);
       return;
     }
     if (video.paused) {
       await video.play().catch(() => {});
       void sendRoomAction("play", { timeSec: currentAbsTime() });
-      showOsd("Reproduciendo", 800);
+      showOsd(L().osdPlaying, 800);
     } else {
       video.pause();
       void sendRoomAction("pause", { timeSec: currentAbsTime() });
-      showOsd("Pausa", 800);
+      showOsd(L().osdPaused, 800);
     }
     syncPlayStateUI();
   }
@@ -2559,7 +1592,7 @@ export function renderCinemaPlayerHtml(params: {
 
   function seekToAbs(targetSec, _immediate) {
     if (!canControl()) {
-      showOsd("Controlado por el anfitrión", 1400);
+      showOsd(L().osdHostControlled, 1400);
       return;
     }
     const dur = getTotalDuration();
@@ -2568,7 +1601,7 @@ export function renderCinemaPlayerHtml(params: {
     state.hostSuppressSyncUntil = Date.now() + 15000;
     updateProgressUI(clamped);
     renderCurrentSubtitle();
-    showOsd("Saltando a " + fmtTime(clamped), 900);
+    showOsd(L().osdSeekingTo(fmtTime(clamped)), 900);
 
     // Coalesce rapid minute clicks / +/-10s taps: cancel prior debounce & abort superseded in-flight fetch
     if (state.seekDebounceTimer) {
@@ -2589,7 +1622,7 @@ export function renderCinemaPlayerHtml(params: {
       state.hostSuppressSyncUntil = Date.now() + 15000;
       try { video.pause(); } catch {}
       clearP2pSegmentCache();
-      showWaitingOverlay("Saltando a " + fmtTime(sendTarget) + " · preparando...", 14);
+      showWaitingOverlay("Saltando a " + fmtTime(sendTarget) + " · preparando...", 14, true);
       updateHostLockUI(false);
 
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -2602,10 +1635,25 @@ export function renderCinemaPlayerHtml(params: {
         state.serverSeeking = false;
         clearSyncBarrierLocal();
         clearWaitingCard(true);
-        showOsd("El salto tardó demasiado (sin respuesta del torrent). Vuelve a intentarlo.", 3200);
+        showOsd(L().osdSeekTimeout, 3200);
         void syncStateFromServer(false);
       } else if (!res.syncBarrier && !(res.snapshot && res.snapshot.syncBarrier)) {
         state.serverSeeking = false;
+        const curSnap = state.snapshot;
+        const curEp = Number((curSnap && curSnap.hls && curSnap.hls.epoch) || 0);
+        if (curSnap && curEp > 0 && state.epochLoaded === curEp) {
+          syncVideoToSnapshot(true);
+          if (waitingCard.style.display === "flex" && !isBarrierLocked()) {
+            const aheadNow = getBufferedAheadAt(video.currentTime || 0);
+            if ((curSnap.paused && video.readyState >= 2) || (!video.paused && video.readyState >= 3 && aheadNow >= 1.2)) {
+              clearWaitingCard(false);
+            } else {
+              startStallRecovery();
+            }
+          }
+        } else if (waitingCard.style.display === "flex" && !isBarrierLocked()) {
+          startStallRecovery();
+        }
       }
       state.hostSuppressSyncUntil = Date.now() + 1800;
       updateHostLockUI(false);
@@ -2623,7 +1671,7 @@ export function renderCinemaPlayerHtml(params: {
     e.stopPropagation();
     if (state.sessionEnded) return;
     if (isSeekInProgress() || waitingCard.style.display === "flex" || stage.classList.contains("loading-active")) {
-      showOsd("Saltando de minuto, espera...", 1000);
+      showOsd(L().osdSeekingWait, 1000);
       return;
     }
     if (video.muted) {
@@ -2662,7 +1710,7 @@ export function renderCinemaPlayerHtml(params: {
       closePopover();
       return;
     }
-    if (state.syncModeActive || state.sessionEnded) return;
+    if (state.syncModeActive || state.sessionEnded || stage.classList.contains("loading-active")) return;
 
     const isTouchTap = (e.pointerType === "touch") || (Date.now() - state.lastTouchAt < 750);
     if (video.muted && !state.firstClickVolDone) {
@@ -2690,7 +1738,7 @@ export function renderCinemaPlayerHtml(params: {
         singleClickExpandTimer = null;
         if (Date.now() < state.suppressClickUntilMs) return;
         if (isSeekInProgress()) {
-          showOsd("Saltando de minuto, espera...", 1000);
+          showOsd(L().osdSeekingWait, 1000);
           return;
         }
         if (canControl()) {
@@ -2705,8 +1753,9 @@ export function renderCinemaPlayerHtml(params: {
     }
 
     // Outside PiP inside Discord: Play/Pause is strictly via its button (or Spacebar).
-    // Clicking the video surface expands/restores Focus/Theater size smoothly.
-    if (BOOT.embed && !getFsElement()) {
+    // Clicking the video surface expands/restores Focus/Theater size smoothly ONLY when there are other participants in the call.
+    // When alone in the call, our substituted tile already fills the stage -> just reveal controls cleanly (no decoupling!).
+    if (BOOT.embed && !getFsElement() && !state.hostSoloInCall) {
       if (singleClickExpandTimer) clearTimeout(singleClickExpandTimer);
       singleClickExpandTimer = setTimeout(() => {
         singleClickExpandTimer = null;
@@ -2727,14 +1776,14 @@ export function renderCinemaPlayerHtml(params: {
   };
   rwBtn.onclick = e => {
     e.stopPropagation();
-    if (!canControl()) { showOsd("Controlado por el anfitrión", 1400); return; }
+    if (!canControl()) { showOsd(L().osdHostControlled, 1400); return; }
     const base = state.pendingSeekTarget !== null ? state.pendingSeekTarget : currentAbsTime();
     seekToAbs(base - 10, false);
     showOsd("-10s", 800);
   };
   fwBtn.onclick = e => {
     e.stopPropagation();
-    if (!canControl()) { showOsd("Controlado por el anfitrión", 1400); return; }
+    if (!canControl()) { showOsd(L().osdHostControlled, 1400); return; }
     const base = state.pendingSeekTarget !== null ? state.pendingSeekTarget : currentAbsTime();
     seekToAbs(base + 10, false);
     showOsd("+10s", 800);
@@ -2762,7 +1811,7 @@ export function renderCinemaPlayerHtml(params: {
   };
   seekWrap.onpointerdown = e => {
     e.stopPropagation();
-    if (!canControl()) { showOsd("Controlado por el anfitrión", 1400); return; }
+    if (!canControl()) { showOsd(L().osdHostControlled, 1400); return; }
     if (getTotalDuration() <= 0) return;
     state.seeking = true;
     const onMove = ev => {
@@ -2879,7 +1928,7 @@ export function renderCinemaPlayerHtml(params: {
   // Binary-Search Custom Subtitles + VTT / SRT / ASS / SSA Converter
   // =========================================================================
   function parseTimestampSec(str) {
-    const m = String(str || "").trim().match(/^(?:(\\d+):)?(\\d{1,2}):(\\d{2})(?:[.,](\\d{1,3}))?$/);
+    const m = String(str || "").trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/);
     if (!m) return NaN;
     const h = m[1] ? Number(m[1]) : 0;
     const min = Number(m[2]);
@@ -2889,7 +1938,7 @@ export function renderCinemaPlayerHtml(params: {
   }
 
   function formatAssTimeToVtt(ts) {
-    const m = String(ts || "").trim().match(/^(\\d+):(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?$/);
+    const m = String(ts || "").trim().match(/^(\d+):(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$/);
     if (!m) return null;
     const hh = m[1].padStart(2, "0");
     const mm = m[2].padStart(2, "0");
@@ -2899,14 +1948,14 @@ export function renderCinemaPlayerHtml(params: {
   }
 
   function convertAssToVtt(text) {
-    const lines = String(text || "").replace(/\\r\\n/g, "\\n").replace(/\\r/g, "\\n").split("\\n");
-    let out = "WEBVTT\\n\\n";
+    const lines = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    let out = "WEBVTT\n\n";
     let formatCols = ["Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text"];
     let inEvents = false;
     for (const raw of lines) {
       const line = raw.trim();
-      if (/^\\[events\\]/i.test(line)) { inEvents = true; continue; }
-      if (/^\\[.+\\]/.test(line)) { inEvents = false; continue; }
+      if (/^\[events\]/i.test(line)) { inEvents = true; continue; }
+      if (/^\[.+\]/.test(line)) { inEvents = false; continue; }
       if (inEvents && /^Format:/i.test(line)) {
         formatCols = line.slice(7).split(",").map(s => s.trim());
         continue;
@@ -2929,13 +1978,13 @@ export function renderCinemaPlayerHtml(params: {
         const eVtt = formatAssTimeToVtt(parts[endIdx >= 0 ? endIdx : 2]);
         let txt = parts[textIdx >= 0 ? textIdx : parts.length - 1] || "";
         txt = txt
-          .replace(/\\{[^}]*\\}/g, "")
-          .replace(/\\\\N/gi, "\\n")
-          .replace(/\\\\n/g, "\\n")
-          .replace(/\\\\h/gi, " ")
+          .replace(/\{[^}]*\}/g, "")
+          .replace(/\\N/gi, "\n")
+          .replace(/\\n/g, "\n")
+          .replace(/\\h/gi, " ")
           .trim();
         if (sVtt && eVtt && txt) {
-          out += sVtt + " --> " + eVtt + "\\n" + txt + "\\n\\n";
+          out += sVtt + " --> " + eVtt + "\n" + txt + "\n\n";
         }
       }
     }
@@ -2943,47 +1992,47 @@ export function renderCinemaPlayerHtml(params: {
   }
 
   function convertRawSubToVtt(raw) {
-    const clean = String(raw || "").replace(/^\\uFEFF/, "");
-    if (/^\\s*WEBVTT/i.test(clean)) {
-      return clean.replace(/\\r\\n/g, "\\n");
+    const clean = String(raw || "").replace(/^\uFEFF/, "");
+    if (/^\s*WEBVTT/i.test(clean)) {
+      return clean.replace(/\r\n/g, "\n");
     }
-    if (/\\[Script Info\\]|^Dialogue:/im.test(clean)) {
+    if (/\[Script Info\]|^Dialogue:/im.test(clean)) {
       return convertAssToVtt(clean);
     }
     // SRT -> WebVTT
-    const blocks = clean.replace(/\\r\\n/g, "\\n").replace(/\\r/g, "\\n").split(/\\n{2,}/);
+    const blocks = clean.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split(/\n{2,}/);
     const out = ["WEBVTT", ""];
     for (const block of blocks) {
-      const lines = block.split("\\n");
+      const lines = block.split("\n");
       const timingIdx = lines.findIndex(l => l.includes("-->"));
       if (timingIdx < 0) continue;
-      const timing = lines[timingIdx].replace(/,(\\d{3})/g, ".$1").trim();
-      const text = lines.slice(timingIdx + 1).join("\\n").trim();
+      const timing = lines[timingIdx].replace(/,(\d{3})/g, ".$1").trim();
+      const text = lines.slice(timingIdx + 1).join("\n").trim();
       if (timing && text) out.push(timing, text, "");
     }
-    return out.join("\\n");
+    return out.join("\n");
   }
 
   function sanitizeCueLine(raw) {
     return String(raw || "")
-      .replace(/<\\/?c[^>]*>/gi, "")
-      .replace(/\\{\\\\[^}]*\\}/g, "")
+      .replace(/<\/?c[^>]*>/gi, "")
+      .replace(/\{\\[^}]*\}/g, "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/&lt;(\\/?(?:b|i|u))&gt;/gi, "<$1>");
+      .replace(/&lt;(\/?(?:b|i|u))&gt;/gi, "<$1>");
   }
 
   function parseVttCues(vttText) {
-    const blocks = String(vttText || "").replace(/\\r\\n/g, "\\n").replace(/\\r/g, "\\n").split(/\\n{2,}/);
+    const blocks = String(vttText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split(/\n{2,}/);
     const cues = [];
     for (const block of blocks) {
-      const lines = block.split("\\n").filter(Boolean);
+      const lines = block.split("\n").filter(Boolean);
       const ti = lines.findIndex(l => l.includes("-->"));
       if (ti < 0) continue;
       const arrow = lines[ti].indexOf("-->");
       const start = parseTimestampSec(lines[ti].slice(0, arrow).trim());
-      const endPart = lines[ti].slice(arrow + 3).trim().split(/\\s+/)[0];
+      const endPart = lines[ti].slice(arrow + 3).trim().split(/\s+/)[0];
       const end = parseTimestampSec(endPart);
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
       const body = lines.slice(ti + 1).map(sanitizeCueLine).join("<br>");
@@ -3046,13 +2095,13 @@ export function renderCinemaPlayerHtml(params: {
     syncVal.textContent = (state.subOffsetSec > 0 ? "+" : "") + state.subOffsetSec.toFixed(1) + "s";
     renderCurrentSubtitle();
     if (showOsdToast !== false) {
-      showOsd("Desfase subtítulos: " + (state.subOffsetSec >= 0 ? "+" : "") + state.subOffsetSec.toFixed(1) + "s", 1100);
+      showOsd(L().osdSubOffset((state.subOffsetSec >= 0 ? "+" : "") + state.subOffsetSec.toFixed(1) + "s"), 1100);
     }
   }
 
   function enterSyncMode() {
     if (state.activeSubId === "off") {
-      showOsd("Activa un subtítulo primero", 1500);
+      showOsd(L().osdEnableSubFirst, 1500);
       return;
     }
     closePopover();
@@ -3072,7 +2121,7 @@ export function renderCinemaPlayerHtml(params: {
     state.subOffsetSec = 0;
     syncVal.textContent = "0.0s";
     renderCurrentSubtitle();
-    showOsd("Desfase restablecido", 900);
+    showOsd(L().osdSubOffsetReset, 900);
   };
   syncPlayBtn.onclick = e => { e.stopPropagation(); void togglePlayAction(); };
 
@@ -3145,7 +2194,7 @@ export function renderCinemaPlayerHtml(params: {
       if (re.test(rawCode) || re.test(rawName)) return name;
     }
     if (rawLabel) {
-      const parts = rawLabel.split(/[\\s·•/()\\[\\],_-]+/).filter(Boolean);
+      const parts = rawLabel.split(/[\s·•/()\[\],_-]+/).filter(Boolean);
       for (const part of parts) {
         for (const [re, name] of LANG_MAP) {
           if (re.test(part)) return name;
@@ -3170,7 +2219,7 @@ export function renderCinemaPlayerHtml(params: {
     const score = t => {
       const originScore = t.origin === "local" ? 0 : (t.origin === "embedded" ? 1 : 2);
       const lbl = String(t.label || "");
-      const isForced = /\\b(forced|forzados?|signs?|songs?)\\b/i.test(lbl) ? 10 : 0;
+      const isForced = /\b(forced|forzados?|signs?|songs?)\b/i.test(lbl) ? 10 : 0;
       const defaultBonus = t.isDefault ? 0 : 1;
       return originScore * 20 + isForced + defaultBonus;
     };
@@ -3307,7 +2356,7 @@ export function renderCinemaPlayerHtml(params: {
       state.subCues = [];
       renderCurrentSubtitle();
       subBtn.classList.remove("accent");
-      showOsd("Subtítulos: Desactivados", 1100);
+      showOsd(L().osdSubOff, 1100);
       return;
     }
 
@@ -3316,13 +2365,13 @@ export function renderCinemaPlayerHtml(params: {
     state.activeEmbeddedSubIndex = (track.origin === "embedded" && typeof track.index === "number") ? track.index : null;
     if (embeddedSubRefreshTimer) { clearInterval(embeddedSubRefreshTimer); embeddedSubRefreshTimer = null; }
     subBtn.classList.add("accent");
-    showOsd("Cargando subtítulo...", 1200);
+    showOsd(L().osdSubLoading, 1200);
 
     try {
       if (track.localVtt) {
         state.subCues = parseVttCues(track.localVtt);
         renderCurrentSubtitle();
-        showOsd("Subtítulos: " + (track.label || state.selectedSubLang), 1300);
+        showOsd(L().osdSubLabel(track.label || state.selectedSubLang), 1300);
         return;
       }
 
@@ -3344,7 +2393,7 @@ export function renderCinemaPlayerHtml(params: {
         if (r.ok) rawText = await r.text();
       }
       if (!rawText) {
-        showOsd("No se pudo cargar el subtítulo", 1800);
+        showOsd(L().osdSubLoadFail, 1800);
         return;
       }
       const vtt = convertRawSubToVtt(rawText);
@@ -3353,10 +2402,10 @@ export function renderCinemaPlayerHtml(params: {
       if (state.activeEmbeddedSubIndex !== null) {
         startEmbeddedSubRefreshLoop();
       }
-      const suffix = state.subCues.length > 0 ? (" (" + state.subCues.length + ")") : (state.activeEmbeddedSubIndex !== null ? " (en vivo)" : "");
-      showOsd("Subtítulos: " + (track.label || state.selectedSubLang) + suffix, 1400);
+      const suffix = state.subCues.length > 0 ? (" (" + state.subCues.length + ")") : (state.activeEmbeddedSubIndex !== null ? L().osdSubLive : "");
+      showOsd(L().osdSubLabel((track.label || state.selectedSubLang) + suffix), 1400);
     } catch {
-      showOsd("Error al cargar subtítulos", 1800);
+      showOsd(L().osdSubLoadErr, 1800);
     }
   }
 
@@ -3431,23 +2480,23 @@ export function renderCinemaPlayerHtml(params: {
       const vtt = convertRawSubToVtt(raw);
       const cues = parseVttCues(vtt);
       if (!cues.length) {
-        showOsd("Archivo sin subtítulos válidos", 1800);
+        showOsd(L().osdSubInvalidFile, 1800);
         return;
       }
       state.localSubCounter += 1;
       const track = {
         id: "local_" + state.localSubCounter,
-        label: file.name.replace(/\\.(srt|vtt|ass|ssa)$/i, ""),
+        label: file.name.replace(/\.(srt|vtt|ass|ssa)$/i, ""),
         language: "local",
-        languageName: "Subida local",
+        languageName: L().subLocalLangName,
         origin: "local",
         localVtt: vtt
       };
       state.localSubs.unshift(track);
       await selectSubtitleTrack(track);
-      showOsd("Subtítulo local cargado (" + cues.length + " líneas)", 1800);
+      showOsd(L().osdSubLocalLoaded(cues.length), 1800);
     } catch {
-      showOsd("No se pudo leer el archivo de subtítulos", 1800);
+      showOsd(L().osdSubReadErr, 1800);
     }
   }
 
@@ -3459,7 +2508,7 @@ export function renderCinemaPlayerHtml(params: {
   stage.addEventListener("dragover", e => { e.preventDefault(); });
   stage.addEventListener("drop", async e => {
     const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f && /\\.(srt|vtt|ass|ssa)$/i.test(f.name || "")) {
+    if (f && /\.(srt|vtt|ass|ssa)$/i.test(f.name || "")) {
       e.preventDefault();
       await addLocalSubtitleFile(f);
     }
@@ -3501,7 +2550,7 @@ export function renderCinemaPlayerHtml(params: {
       langCol.className = "pop-sub-list";
       const langHead = document.createElement("div");
       langHead.className = "pop-sub-col-title";
-      langHead.textContent = "Subtitles Languages";
+      langHead.textContent = L().subColLangs;
       langCol.appendChild(langHead);
 
       const offBtn = document.createElement("button");
@@ -3523,14 +2572,14 @@ export function renderCinemaPlayerHtml(params: {
         variantCol.innerHTML = "";
         const varHead = document.createElement("div");
         varHead.className = "pop-sub-col-title";
-        varHead.textContent = "Subtitles Variants";
+        varHead.textContent = L().subColVariants;
         variantCol.appendChild(varHead);
 
         const list = (lang && groups.get(lang)) || [];
         if (!list.length) {
           const empty = document.createElement("div");
           empty.className = "pop-sub-empty";
-          empty.textContent = tracks.length ? "Selecciona un idioma para ver sus pistas." : "No se encontraron subtítulos.";
+          empty.textContent = tracks.length ? L().subSelectPrompt : L().subNoneFound;
           variantCol.appendChild(empty);
           return;
         }
@@ -3601,7 +2650,7 @@ export function renderCinemaPlayerHtml(params: {
       const addLocalBtn = document.createElement("button");
       addLocalBtn.type = "button";
       addLocalBtn.className = "pop-item pop-item-add";
-      addLocalBtn.innerHTML = '<span class="pop-item-main">+ Cargar .srt / .ass</span>';
+      addLocalBtn.innerHTML = '<span class="pop-item-main">' + L().subAddLocal + '</span>';
       addLocalBtn.onclick = ev => {
         ev.stopPropagation();
         closePopover();
@@ -3616,7 +2665,7 @@ export function renderCinemaPlayerHtml(params: {
       rightCol.className = "pop-sub-controls";
       const setHead = document.createElement("div");
       setHead.className = "pop-sub-col-title";
-      setHead.textContent = "Subtitles Settings";
+      setHead.textContent = L().subColSettings;
       rightCol.appendChild(setHead);
 
       const makeStepper = (label, getDisplay, onDec, onInc) => {
@@ -3660,14 +2709,14 @@ export function renderCinemaPlayerHtml(params: {
       };
 
       rightCol.appendChild(makeStepper(
-        "Delay",
+        L().subDelay,
         () => fmtOffset(state.subOffsetSec),
         () => adjustSubOffset(-0.5, false),
         () => adjustSubOffset(0.5, false)
       ));
 
       rightCol.appendChild(makeStepper(
-        "Size",
+        L().subSize,
         () => state.subSizePct + "%",
         () => {
           state.subSizePct = Math.max(60, state.subSizePct - 10);
@@ -3682,7 +2731,7 @@ export function renderCinemaPlayerHtml(params: {
       ));
 
       rightCol.appendChild(makeStepper(
-        "Vertical Position",
+        L().subVertPos,
         () => state.subPosPct + "%",
         () => {
           state.subPosPct = Math.max(-20, state.subPosPct - 5);
@@ -3700,7 +2749,7 @@ export function renderCinemaPlayerHtml(params: {
         const syncLaunch = document.createElement("button");
         syncLaunch.type = "button";
         syncLaunch.className = "sub-sync-launch";
-        syncLaunch.textContent = "Sincronizar en vídeo";
+        syncLaunch.textContent = L().subSyncVideo;
         syncLaunch.onclick = ev => {
           ev.stopPropagation();
           enterSyncMode();
@@ -3731,15 +2780,15 @@ export function renderCinemaPlayerHtml(params: {
     const snapAudio = (state.snapshot && state.snapshot.hls && state.snapshot.hls.audioTracks) || [];
     const hlsTracks = state.hls && Array.isArray(state.hls.audioTracks) ? state.hls.audioTracks : [];
     const count = Math.max(snapAudio.length, hlsTracks.length);
-    const items = [{ header: "Pista de audio" }];
+    const items = [{ header: L().audioHeader }];
     if (!count) {
-      items.push({ header: "Pista principal (Única)" });
+      items.push({ header: L().audioSingle });
       return items;
     }
     for (let i = 0; i < count; i++) {
       const s = snapAudio[i];
       const h = hlsTracks[i];
-      const label = (s && (s.languageName || s.label)) || (h && (h.name || h.lang)) || ("Pista " + (i + 1));
+      const label = (s && (s.languageName || s.label)) || (h && (h.name || h.lang)) || L().audioTrackN(i + 1);
       const detail = [s && s.codec ? s.codec.toUpperCase() : "", s && s.channels ? s.channels + "ch" : ""].filter(Boolean).join(" · ");
       const snapAudioIdx = state.snapshot && state.snapshot.hls && typeof state.snapshot.hls.activeAudioIndex === "number"
         ? state.snapshot.hls.activeAudioIndex
@@ -3755,19 +2804,19 @@ export function renderCinemaPlayerHtml(params: {
             state.hls.audioTrack = i;
             state.activeHlsAudioIdx = i;
             audioBtn.classList.toggle("accent", i !== 0);
-            showOsd("Audio: " + label, 1300);
+            showOsd(L().osdAudio(label), 1300);
           } else if (snapAudio.length > 1) {
             if (!canControl()) {
-              showOsd("Controlado por el anfitrión", 1400);
+              showOsd(L().osdHostControlled, 1400);
               return;
             }
             if (i === curIdx) return;
             state.activeHlsAudioIdx = i;
             audioBtn.classList.toggle("accent", i !== 0);
-            showOsd("Cambiando audio: " + label, 1500);
+            showOsd(L().osdSwitchingAudio(label), 1500);
             await sendRoomAction("switch_audio", { audioIndex: s ? s.index : i });
           } else if (state.directPlayUrl) {
-            showOsd("Reproducción directa usa pista principal", 1600);
+            showOsd(L().osdDirectAudio, 1600);
           }
         }
       });
@@ -3783,18 +2832,18 @@ export function renderCinemaPlayerHtml(params: {
   function openSpeedPopover(anchorEl) {
     const curRate = video.playbackRate || 1;
     openPopover("speed", anchorEl || speedBtn, [
-      { header: "Velocidad" },
+      { header: L().speedHeader },
       ...[0.5, 0.75, 1, 1.25, 1.5, 2].map(r => ({
         label: r + "x",
         active: Math.abs(curRate - r) < 0.02,
         onClick: () => {
           if (!canControl()) {
-            showOsd("Controlado por el anfitrión", 1400);
+            showOsd(L().osdHostControlled, 1400);
             return;
           }
           video.playbackRate = r;
           speedBtn.classList.toggle("accent", Math.abs(r - 1) > 0.02);
-          showOsd("Velocidad: " + r + "x", 1100);
+          showOsd(L().osdSpeed(r), 1100);
           void sendRoomAction("rate", { rate: r });
         }
       }))
@@ -3816,22 +2865,32 @@ export function renderCinemaPlayerHtml(params: {
     e.stopPropagation();
     state.displayModeIdx = (state.displayModeIdx + 1) % DISPLAY_MODES.length;
     applyDisplayMode();
-    showOsd("Pantalla: " + DISPLAY_MODES[state.displayModeIdx].name, 1300);
+    showOsd(L().osdScreen(DISPLAY_MODES[state.displayModeIdx].name), 1300);
   };
 
   // PiP (Custom borderless aspect-locked draggable/resizable in Discord embed + external Electron popout) & Fullscreen
   if (isPopoutWindow) {
     pipBtn.classList.add("accent");
-    pipBtn.title = "Volver a acoplar en Discord";
+    pipBtn.title = L().pipDockTitle;
   }
 
   window.addEventListener("message", ev => {
     if (!ev.data || ev.data.type !== "CINEMACORD_HOST_STATE") return;
+    if (ev.data.uiLang === "en" || ev.data.uiLang === "es") {
+      if (uiLang !== ev.data.uiLang) {
+        uiLang = ev.data.uiLang;
+        try { localStorage.setItem("cc_ui_lang", uiLang); } catch {}
+        applyPlayerStaticLocale();
+        updateHostLockUI(false);
+        if (state.activeMenu) closePopover();
+      }
+    }
     const nextPip = isPopoutWindow ? true : Boolean(ev.data.pip);
     const changed = nextPip !== state.inPip;
     state.inPip = nextPip;
     state.isMaximized = Boolean(ev.data.maximized);
     state.hostCompactTile = Boolean(ev.data.compactTile);
+    state.hostSoloInCall = Boolean(ev.data.soloInCall);
     if (typeof ev.data.showNetworkHud === "boolean") {
       setNetworkHudVisible(ev.data.showNetworkHud, false);
     }
@@ -3888,11 +2947,11 @@ export function renderCinemaPlayerHtml(params: {
     if (returnCallBtn) {
       const inVoice = Boolean(ev.data.inVoiceCall);
       returnCallBtn.classList.toggle("join-call", !inVoice);
-      returnCallBtn.title = inVoice ? "Volver a la vista de la llamada" : "Unirse a la llamada";
+      returnCallBtn.title = inVoice ? L().returnCallTitle : L().joinCallTitle;
       returnCallBtn.setAttribute("aria-label", returnCallBtn.title);
     }
     if (changed && nextPip && Boolean(ev.data.explicitPip) && !isPopoutWindow) {
-      showOsd("PiP: arrastra para mover · esquinas para redimensionar", 2400);
+      showOsd(L().osdPipHint, 2400);
     }
   });
 
@@ -3945,7 +3004,7 @@ export function renderCinemaPlayerHtml(params: {
 
   stage.addEventListener("mousedown", e => {
     if ((!state.inPip || !BOOT.embed) && !isPopoutWindow) return;
-    if (popover.contains(e.target) || syncBar.contains(e.target) || (viewersFloat && viewersFloat.contains(e.target))) return;
+    if (popover.contains(e.target) || syncBar.contains(e.target) || (viewersFloat && viewersFloat.contains(e.target)) || (nextEpCard && nextEpCard.contains(e.target))) return;
     if (e.target && e.target.closest && e.target.closest(".popout-handle")) return;
 
     const sendPipGesture = msg => {
@@ -4150,7 +3209,7 @@ export function renderCinemaPlayerHtml(params: {
       try { await (document.exitFullscreen || document.webkitExitFullscreen)?.call(document); } catch {}
     }
     if (!enteredPip) {
-      showOsd("Tu navegador bloqueó PiP automático · usa el icono PiP", 2200);
+      showOsd(L().osdAutoPipBlocked, 2200);
     }
   }
 
@@ -4301,7 +3360,7 @@ export function renderCinemaPlayerHtml(params: {
 
   async function probeNetworkTelemetry() {
     let routeKind = "tunnel";
-    let routeLabel = (state.isHost || (state.snapshot && state.snapshot.isMirror)) ? "Local" : "Túnel";
+    let routeLabel = (state.isHost || (state.snapshot && state.snapshot.isMirror)) ? L().local : L().tunnel;
     let bestRttMs = null;
     let openPeers = 0;
 
@@ -4327,10 +3386,10 @@ export function renderCinemaPlayerHtml(params: {
             const isRelay = (lc && lc.candidateType === "relay") || (rc && rc.candidateType === "relay");
             if (isRelay) {
               routeKind = "turn";
-              routeLabel = "Relay TURN";
+              routeLabel = L().turnRelay;
             } else if (routeKind !== "turn") {
               routeKind = "direct";
-              routeLabel = "P2P Directo";
+              routeLabel = L().directP2p;
             }
             if (typeof activePair.currentRoundTripTime === "number" && Number.isFinite(activePair.currentRoundTripTime)) {
               const rtt = Math.round(activePair.currentRoundTripTime * 1000);
@@ -4342,7 +3401,7 @@ export function renderCinemaPlayerHtml(params: {
     }
     if (openPeers > 0 && routeKind === "tunnel") {
       routeKind = "direct";
-      routeLabel = "P2P Directo";
+      routeLabel = L().directP2p;
     }
 
     // Real video FPS measurement (lightweight delta)
@@ -4445,7 +3504,7 @@ export function renderCinemaPlayerHtml(params: {
     const heading = document.createElement("div");
     heading.className = "stats-title";
     const headingText = document.createElement("span");
-    headingText.textContent = "Conexión y Red P2P";
+    headingText.textContent = L().statsHeading;
     heading.appendChild(headingText);
     card.appendChild(heading);
 
@@ -4466,12 +3525,12 @@ export function renderCinemaPlayerHtml(params: {
       return v;
     };
 
-    const vRoute = makeMetric("Conexión", state.netRouteLabel || "Local");
-    const vP2p = makeMetric("Peers P2P", "0");
-    const vSaved = makeMetric("Ahorrado P2P", "0.0 MB");
-    const vBuf = makeMetric("Buffer", "+0s");
-    const vSpeed = makeMetric("Tráfico", "—");
-    const vMode = makeMetric("Stream", "Auto");
+    const vRoute = makeMetric(L().statsRoute, state.netRouteLabel || L().local);
+    const vP2p = makeMetric(L().statsPeers, "0");
+    const vSaved = makeMetric(L().statsSaved, "0.0 MB");
+    const vBuf = makeMetric(L().statsBuf, "+0s");
+    const vSpeed = makeMetric(L().statsTraffic, "—");
+    const vMode = makeMetric(L().statsStream, "Auto");
     card.appendChild(grid);
 
     const acts = document.createElement("div");
@@ -4479,20 +3538,20 @@ export function renderCinemaPlayerHtml(params: {
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "stats-action-btn";
-    copyBtn.textContent = "Copiar enlace";
+    copyBtn.textContent = L().copyLink;
     copyBtn.onclick = async ev => {
       ev.stopPropagation();
       const shareUrl = (state.snapshot && (state.snapshot.publicUrl || state.snapshot.localUrl)) || window.location.href;
       try {
         await navigator.clipboard?.writeText(shareUrl);
-        copyBtn.textContent = "¡Copiado!";
-        setTimeout(() => { copyBtn.textContent = "Copiar enlace"; }, 1400);
+        copyBtn.textContent = L().copiedBang;
+        setTimeout(() => { copyBtn.textContent = L().copyLink; }, 1400);
       } catch {}
     };
     const syncNowBtn = document.createElement("button");
     syncNowBtn.type = "button";
     syncNowBtn.className = "stats-action-btn";
-    syncNowBtn.textContent = "Re-sincronizar";
+    syncNowBtn.textContent = L().resync;
     syncNowBtn.onclick = async ev => {
       ev.stopPropagation();
       const tok = state.snapshot && state.snapshot.token;
@@ -4504,7 +3563,7 @@ export function renderCinemaPlayerHtml(params: {
         if (nextSnap) {
           state.snapshot = nextSnap;
           syncVideoToSnapshot(true);
-          showOsd("Sincronizado con la sala", 1200);
+          showOsd(L().osdSyncedRoom, 1200);
         }
       } catch {}
     };
@@ -4512,7 +3571,7 @@ export function renderCinemaPlayerHtml(params: {
     hudToggleBtn.type = "button";
     hudToggleBtn.className = "stats-action-btn";
     const syncHudBtnLabel = () => {
-      hudToggleBtn.textContent = state.showNetworkHud ? "HUD red: ON" : "HUD red: OFF";
+      hudToggleBtn.textContent = state.showNetworkHud ? L().hudOn : L().hudOff;
     };
     syncHudBtnLabel();
     hudToggleBtn.onclick = ev => {
@@ -4577,7 +3636,7 @@ export function renderCinemaPlayerHtml(params: {
     pendingMagnetDownload = null;
     dlWarnModal.classList.remove("open");
     if (dlDnsGuide) dlDnsGuide.classList.remove("open");
-    if (dlWarnGuideBtn) dlWarnGuideBtn.textContent = "Guía VPN y DNS";
+    if (dlWarnGuideBtn) dlWarnGuideBtn.textContent = L().dlGuideClosed;
   }
   function openDownloadWarningModal(magnetUri) {
     pendingMagnetDownload = magnetUri;
@@ -4588,21 +3647,21 @@ export function renderCinemaPlayerHtml(params: {
     dlWarnGuideBtn.onclick = e => {
       e.stopPropagation();
       const isOpen = dlDnsGuide.classList.toggle("open");
-      dlWarnGuideBtn.textContent = isOpen ? "Ocultar guía" : "Guía VPN y DNS";
+      dlWarnGuideBtn.textContent = isOpen ? L().dlGuideOpen : L().dlGuideClosed;
     };
   }
   if (copyDnsHostBtn) {
     copyDnsHostBtn.onclick = async e => {
       e.stopPropagation();
       try { await navigator.clipboard?.writeText("dns.adguard-dns.com"); } catch {}
-      showOsd("DNS copiado: dns.adguard-dns.com", 1800);
+      showOsd(L().osdDnsCopied, 1800);
     };
   }
   if (copyDnsIpv4Btn) {
     copyDnsIpv4Btn.onclick = async e => {
       e.stopPropagation();
       try { await navigator.clipboard?.writeText("94.140.14.14 / 94.140.15.15"); } catch {}
-      showOsd("DNS IPv4 copiados: 94.140.14.14 y 94.140.15.15", 1800);
+      showOsd(L().osdDns4Copied, 1800);
     };
   }
   dlWarnModal.onclick = e => {
@@ -4620,7 +3679,7 @@ export function renderCinemaPlayerHtml(params: {
     if (!uri) return;
     try { await navigator.clipboard?.writeText(uri); } catch {}
     try { window.open(uri, "_blank"); } catch {}
-    showOsd("Magnet abierto y copiado · 0% impacto en la sala", 2200);
+    showOsd(L().osdMagnetCopied, 2200);
   };
 
   // More / Settings Popover (only actions without a dedicated bar button + zero-impact Magnet download)
@@ -4630,9 +3689,9 @@ export function renderCinemaPlayerHtml(params: {
     const mMode = DISPLAY_MODES[state.displayModeIdx] || DISPLAY_MODES[0];
     const media = (state.snapshot && state.snapshot.media) || {};
     const items = [
-      { header: "Sala y Descarga" },
+      { header: L().moreHeader },
       {
-        label: "Re-sincronizar vídeo",
+        label: L().moreResync,
         onClick: async () => {
           const tok = state.snapshot && state.snapshot.token;
           if (!tok) return;
@@ -4642,7 +3701,7 @@ export function renderCinemaPlayerHtml(params: {
           if (nextSnap) {
             state.snapshot = nextSnap;
             syncVideoToSnapshot(true);
-            showOsd("Sincronizado", 1100);
+            showOsd(L().osdSynced, 1100);
           }
         }
       }
@@ -4650,8 +3709,8 @@ export function renderCinemaPlayerHtml(params: {
 
     if (media.magnetUri) {
       items.push({
-        label: "Descargar archivo (Magnet P2P)",
-        badge: "Sin impacto",
+        label: L().moreDownload,
+        badge: L().moreZeroImpact,
         onClick: () => openDownloadWarningModal(media.magnetUri)
       });
     }
@@ -4659,7 +3718,7 @@ export function renderCinemaPlayerHtml(params: {
     // Only expose overflow buttons when hidden on very narrow tiles
     if (isHidden(speedBtn)) {
       items.push({
-        label: "Velocidad",
+        label: L().moreSpeed,
         badge: (video.playbackRate || 1) + "x",
         keepOpen: true,
         onClick: () => openSpeedPopover(moreBtn)
@@ -4667,21 +3726,21 @@ export function renderCinemaPlayerHtml(params: {
     }
     if (isHidden(aspectBtn)) {
       items.push({
-        label: "Modo de pantalla",
+        label: L().moreScreen,
         badge: mMode.name,
         keepOpen: true,
         onClick: () => {
           state.displayModeIdx = (state.displayModeIdx + 1) % DISPLAY_MODES.length;
           applyDisplayMode();
-          showOsd("Pantalla: " + DISPLAY_MODES[state.displayModeIdx].name, 1200);
+          showOsd(L().osdScreen(DISPLAY_MODES[state.displayModeIdx].name), 1200);
           moreBtn.click();
         }
       });
     }
     if (isHidden(statsBtn)) {
       items.push({
-        label: "Estadísticas y Red P2P",
-        badge: (state.snapshot && state.snapshot.viewers ? state.snapshot.viewers : 1) + " viendo",
+        label: L().moreStats,
+        badge: L().moreWatching(state.snapshot && state.snapshot.viewers ? state.snapshot.viewers : 1),
         keepOpen: true,
         onClick: () => openStatsCard(moreBtn)
       });
@@ -4689,13 +3748,13 @@ export function renderCinemaPlayerHtml(params: {
 
     if (state.isHost) {
       const p2pOn = !(state.snapshot && state.snapshot.p2pEnabled === false);
-      items.push({ header: "Anfitrión" });
+      items.push({ header: L().moreHostHeader });
       items.push({
-        label: p2pOn ? "P2P WebRTC Swarm: Activo" : "P2P WebRTC Swarm: Desactivado",
+        label: p2pOn ? L().moreP2pOn : L().moreP2pOff,
         active: p2pOn,
         onClick: async () => {
           await sendRoomAction("toggle_p2p", { p2pEnabled: !p2pOn });
-          showOsd(!p2pOn ? "P2P activado" : "P2P desactivado", 1400);
+          showOsd(!p2pOn ? L().osdP2pOn : L().osdP2pOff, 1400);
         }
       });
     }
@@ -4708,13 +3767,13 @@ export function renderCinemaPlayerHtml(params: {
     if (e.code === "Space" || key === "k") { e.preventDefault(); void togglePlayAction(); }
     else if (e.key === "ArrowLeft") {
       e.preventDefault();
-      if (!canControl()) { showOsd("Controlado por el anfitrión", 1200); return; }
+      if (!canControl()) { showOsd(L().osdHostControlled, 1200); return; }
       const base = state.pendingSeekTarget !== null ? state.pendingSeekTarget : currentAbsTime();
       seekToAbs(base - 5, false);
       showOsd("-5s", 700);
     } else if (e.key === "ArrowRight") {
       e.preventDefault();
-      if (!canControl()) { showOsd("Controlado por el anfitrión", 1200); return; }
+      if (!canControl()) { showOsd(L().osdHostControlled, 1200); return; }
       const base = state.pendingSeekTarget !== null ? state.pendingSeekTarget : currentAbsTime();
       seekToAbs(base + 5, false);
       showOsd("+5s", 700);
@@ -4739,7 +3798,7 @@ export function renderCinemaPlayerHtml(params: {
       video.volume = desiredVolume;
       persistVolume(desiredVolume);
       syncVolumeUI();
-      showOsd("Volumen: " + Math.round(desiredVolume * 100) + "%", 900);
+      showOsd(L().osdVolume(Math.round(desiredVolume * 100)), 900);
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       desiredVolume = Math.max(0, video.volume - 0.05);
@@ -4747,7 +3806,7 @@ export function renderCinemaPlayerHtml(params: {
       video.muted = desiredVolume <= 0.001;
       persistVolume(desiredVolume);
       syncVolumeUI();
-      showOsd("Volumen: " + Math.round(desiredVolume * 100) + "%", 900);
+      showOsd(L().osdVolume(Math.round(desiredVolume * 100)), 900);
     } else if (key === "m") { e.preventDefault(); muteBtn.click(); }
     else if (key === "f") { e.preventDefault(); fsBtn.click(); }
     else if (e.key === "Escape") {
@@ -4784,6 +3843,48 @@ export function renderCinemaPlayerHtml(params: {
     return false;
   }
 
+  function sendHostBufferingTick(force) {
+    if (!state.isHost || state.epochLoaded <= 0 || isBarrierLocked() || state.seeking || state.sessionEnded) return;
+    const now = Date.now();
+    if (!force && now - state.lastBufferingTickAtMs < 4000) return;
+    state.lastBufferingTickAtMs = now;
+    const curTok = state.snapshot && state.snapshot.token;
+    if (!curTok) return;
+    const headers = { "Content-Type": "application/json" };
+    if (state.hostSecret) headers["X-Host-Secret"] = state.hostSecret;
+    void fetch("/api/room/" + encodeURIComponent(curTok) + "/action", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "host_tick",
+        timeSec: currentAbsTime(),
+        buffering: true,
+        epoch: state.epochLoaded,
+        hostSecret: state.hostSecret
+      })
+    }).catch(() => {});
+  }
+
+  async function requestSelfHealReanchor(_reason) {
+    if (state.sessionEnded || isBarrierLocked() || state.seekDebounceTimer !== null || !canControl()) return;
+    if (state.directPlayUrl) return;
+    const now = Date.now();
+    if (now - state.lastAutoReanchorAtMs < 12000) return;
+    state.lastAutoReanchorAtMs = now;
+    state.consecutiveFragErrors = 0;
+    const target = Math.max(0, currentAbsTime());
+    state.serverSeeking = true;
+    state.rebuffering = false;
+    state.rebufferingStartedAtMs = 0;
+    try { video.pause(); } catch {}
+    showWaitingOverlay(L().connectingPlayback, Math.max(32, state.loadPct || 32), false);
+    const res = await sendRoomAction("seek", { timeSec: target, forceReanchor: true });
+    state.serverSeeking = false;
+    if (!res) {
+      void syncStateFromServer(true);
+    }
+  }
+
   function enterRebufferState(label) {
     if (state.sessionEnded || isBarrierLocked() || state.seekDebounceTimer !== null) return;
     if (state.snapshot && state.snapshot.paused) return;
@@ -4794,7 +3895,8 @@ export function renderCinemaPlayerHtml(params: {
     state.rebuffering = true;
     state.rebufferingStartedAtMs = Date.now();
     try { if (!video.paused) video.pause(); } catch {}
-    showWaitingOverlay(label || "Cargando búfer...", 32);
+    showWaitingOverlay(label || L().loadingBuf, 32, false);
+    sendHostBufferingTick(true);
     startStallRecovery();
     syncPlayStateUI();
   }
@@ -4826,7 +3928,7 @@ export function renderCinemaPlayerHtml(params: {
     const waitedMs = Date.now() - (state.rebufferingStartedAtMs || Date.now());
     const pct = Math.min(96, 32 + Math.min(1, ahead / REBUFFER_RESUME_AHEAD_SEC) * 64);
     const aheadLabel = ahead >= 0.2 ? (" (" + ahead.toFixed(1) + "s / " + REBUFFER_RESUME_AHEAD_SEC.toFixed(0) + "s)") : "";
-    updateWaitingProgress(pct, "Cargando búfer" + aheadLabel + "...");
+    updateWaitingProgress(pct, L().loadingBufAhead(aheadLabel));
 
     const readyByCushion = ahead >= REBUFFER_RESUME_AHEAD_SEC && video.readyState >= 2;
     const readyByTimeoutFallback = waitedMs >= 14000 && ahead >= 3.0 && video.readyState >= 3;
@@ -4854,14 +3956,39 @@ export function renderCinemaPlayerHtml(params: {
   }
 
   function tryRecoverPlaybackStall() {
-    if (state.sessionEnded || isBarrierLocked() || state.seekDebounceTimer !== null) return;
+    if (state.sessionEnded || state.seekDebounceTimer !== null) return;
+    const elapsed = stallStartedAtMs ? (Date.now() - stallStartedAtMs) : 0;
+    if (isBarrierLocked()) {
+      // Safety net: if serverSeeking was somehow left set without an active fetch or barrier, clear it & resync!
+      if (state.serverSeeking && !state.activeBarrier && !(state.snapshot && state.snapshot.syncBarrier) && !state.seekAbortController && elapsed >= 6000) {
+        state.serverSeeking = false;
+        stallStartedAtMs = Date.now();
+        void syncStateFromServer(true);
+      }
+      return;
+    }
     if (state.snapshot && state.snapshot.paused) {
       state.rebuffering = false;
       state.rebufferingStartedAtMs = 0;
       if (video.readyState >= 2) clearWaitingCard(false);
       return;
     }
+    if (state.pendingHlsJump !== null && Number.isFinite(video.duration) && video.duration >= state.pendingHlsJump - 0.5) {
+      const target = state.pendingHlsJump;
+      state.pendingHlsJump = null;
+      try { video.currentTime = Math.min(video.duration - 0.1, target); } catch {}
+      if (!state.rebuffering) {
+        clearWaitingCard(false);
+        if (state.snapshot && !state.snapshot.paused && video.paused) {
+          void video.play().catch(() => {});
+        }
+      }
+      return;
+    }
     if (state.rebuffering && maybeFinishRebuffer()) return;
+    if (state.rebuffering && state.isHost) {
+      sendHostBufferingTick(false);
+    }
     const curT = Number(video.currentTime || 0);
     // 1. If there is a tiny fMP4/PTS buffer hole right ahead of currentTime, jump cleanly over it!
     try {
@@ -4884,21 +4011,29 @@ export function renderCinemaPlayerHtml(params: {
       }
       return;
     }
-    // 3. Otherwise kick HLS loader (or reload if manifest never parsed!) or resync with server if stalled > 4.5s / 12s
-    const elapsed = stallStartedAtMs ? (Date.now() - stallStartedAtMs) : 0;
+    // 3. Otherwise kick HLS loader (throttled to every 5s so in-flight segments are never aborted!),
+    //    reload if manifest never parsed, or re-anchor a fresh epoch if persistently stalled!
     if (elapsed >= 5500 && !state.directPlayUrl && !state.hlsManifestParsed && state.snapshot && state.snapshot.hls && state.snapshot.hls.ready) {
       stallStartedAtMs = Date.now();
       loadHlsForSnapshot(state.snapshot, true);
       return;
     }
-    if (elapsed >= 4500 && state.hls && state.hlsManifestParsed && !state.directPlayUrl) {
+    const nowMs = Date.now();
+    if (elapsed >= 4500 && state.hls && state.hlsManifestParsed && !state.directPlayUrl && (nowMs - state.lastStallStartLoadAtMs >= 5000)) {
+      state.lastStallStartLoadAtMs = nowMs;
       try { state.hls.startLoad(curT); } catch {}
     }
+    const rebufElapsed = state.rebufferingStartedAtMs ? (nowMs - state.rebufferingStartedAtMs) : elapsed;
+    if (state.rebuffering && rebufElapsed >= 18000 && ahead < 1.0 && !state.directPlayUrl && canControl()) {
+      stallStartedAtMs = nowMs;
+      void requestSelfHealReanchor("rebuffer_timeout");
+      return;
+    }
     if (elapsed >= 12000 && !state.rebuffering) {
-      stallStartedAtMs = Date.now();
+      stallStartedAtMs = nowMs;
       void syncStateFromServer(true);
     } else if (elapsed >= 10000 && state.rebuffering) {
-      stallStartedAtMs = Date.now();
+      stallStartedAtMs = nowMs;
       void syncStateFromServer(false);
     }
   }
@@ -4959,7 +4094,7 @@ export function renderCinemaPlayerHtml(params: {
   function sendBarrierReadyNow(barrier) {
     if (!barrier || barrier.readySent) return;
     barrier.readySent = true;
-    updateWaitingProgress(95, "Búfer listo · sincronizando espectadores (" + Math.max(1, barrier.readyCount || 1) + "/" + Math.max(1, barrier.totalCount || 1) + ")...");
+    updateWaitingProgress(95, L().barrierReady(Math.max(1, barrier.readyCount || 1), Math.max(1, barrier.totalCount || 1)));
     const token = state.snapshot && state.snapshot.token;
     if (!token) return;
     const headers = { "Content-Type": "application/json" };
@@ -4990,7 +4125,7 @@ export function renderCinemaPlayerHtml(params: {
     const fillPct = Math.min(92, 26 + Math.max(secRatio, byteRatio) * 66);
     const mbText = mb >= 0.05 ? (" · " + mb.toFixed(1) + " MB") : "";
     const secText = aheadSec >= 0.2 ? (" (" + aheadSec.toFixed(1) + "s)") : "";
-    updateWaitingProgress(fillPct, "Saltando a " + fmtTime(b.targetSec) + " · cargando búfer" + mbText + secText);
+    updateWaitingProgress(fillPct, L().barrierSeeking(fmtTime(b.targetSec), mbText, secText));
 
     const nearEof = isNearRealEof(localTarget, aheadSec);
     const hasEnoughBuffer =
@@ -5011,7 +4146,7 @@ export function renderCinemaPlayerHtml(params: {
       state.activeBarrier.readyCount = barrierInfo.readyCount || 0;
       state.activeBarrier.totalCount = barrierInfo.totalCount || 1;
       if (state.activeBarrier.readySent) {
-        updateWaitingProgress(96, "Sincronizando espectadores (" + barrierInfo.readyCount + "/" + barrierInfo.totalCount + ")...");
+        updateWaitingProgress(96, L().barrierSyncing(barrierInfo.readyCount, barrierInfo.totalCount));
       }
       return;
     }
@@ -5045,7 +4180,7 @@ export function renderCinemaPlayerHtml(params: {
       evaluateSyncBarrierProgress();
     }, 220);
     state.activeBarrier = b;
-    showWaitingOverlay("Saltando a " + fmtTime(b.targetSec) + " · cargando búfer...", 26);
+    showWaitingOverlay(L().barrierSeekingInit(fmtTime(b.targetSec)), 26);
     updateHostLockUI(false);
     syncPlayStateUI();
   }
@@ -5096,7 +4231,7 @@ export function renderCinemaPlayerHtml(params: {
     waitingTimer = setTimeout(() => {
       waitingTimer = null;
       if (!video.paused && video.readyState < 3 && !state.rebuffering) {
-        enterRebufferState("Cargando búfer...");
+        enterRebufferState(L().loadingBuf);
       }
     }, 450);
   });
@@ -5107,7 +4242,7 @@ export function renderCinemaPlayerHtml(params: {
     waitingTimer = setTimeout(() => {
       waitingTimer = null;
       if (!video.paused && !state.rebuffering && getBufferedAheadAt(video.currentTime || 0) < 1.0) {
-        enterRebufferState("Cargando búfer...");
+        enterRebufferState(L().loadingBuf);
       }
     }, 500);
   });
@@ -5118,6 +4253,9 @@ export function renderCinemaPlayerHtml(params: {
     if (!isNearRealEof(curT, 0)) {
       enterRebufferState("Reconectando flujo...");
       void syncStateFromServer(false);
+    } else {
+      updateNextEpisodePrompt();
+      revealOsc();
     }
   });
   video.addEventListener("playing", () => {
@@ -5450,13 +4588,14 @@ export function renderCinemaPlayerHtml(params: {
     return class P2pFragLoader extends DefaultLoader {
       load(context, config, callbacks) {
         const url = context && context.url ? String(context.url) : "";
-        const isSeg = /\\.(m4s|mp4|ts)(\\?|$)/i.test(url);
+        const isSeg = /\.(m4s|mp4|ts)(\?|$)/i.test(url);
+        const isInitSeg = /init\.mp4(\?|$)/i.test(url);
         const key = segmentCacheKey(url);
         const trackBarrierBytes = byteLen => {
           if (byteLen > 0 && state.activeBarrier && !state.activeBarrier.readySent) {
             state.activeBarrier.bytesLoaded += byteLen;
             evaluateSyncBarrierProgress();
-          } else if (byteLen > 0 && waitingCard.style.display === "flex" && !isBarrierLocked()) {
+          } else if (byteLen > 0 && !isInitSeg && !state.rebuffering && waitingCard.style.display === "flex" && !isBarrierLocked()) {
             updateWaitingProgress(Math.min(92, (state.loadPct || 25) + 18));
           }
         };
@@ -5579,6 +4718,22 @@ export function renderCinemaPlayerHtml(params: {
       return;
     }
 
+    const nextMediaId = (snap.media && snap.media.id) || "";
+    if (nextMediaId && state.lastMediaId && nextMediaId !== state.lastMediaId) {
+      state.lastMediaId = nextMediaId;
+      state.nextEpDismissedId = "";
+      state.nextEpLoading = false;
+      state.userTouchedSub = false;
+      state.activeSubId = "off";
+      state.activeEmbeddedSubIndex = null;
+      state.subCues = [];
+      state.lastCueHtml = "";
+      if (subOverlay) subOverlay.style.display = "none";
+      nextEpCard?.classList.remove("visible");
+    } else if (nextMediaId) {
+      state.lastMediaId = nextMediaId;
+    }
+
     movieTitle.textContent = (snap.media && snap.media.title ? snap.media.title : "CinemaCord")
       + (snap.media && snap.media.subtitle ? (" - " + snap.media.subtitle) : "");
     syncLoadingBrand();
@@ -5598,8 +4753,9 @@ export function renderCinemaPlayerHtml(params: {
     state.lastHlsReloadAtMs = Date.now();
     state.pendingHlsJump = null;
     state.hlsManifestParsed = false;
+    state.consecutiveFragErrors = 0;
     if (!isBarrierLocked()) {
-      showWaitingOverlay("Conectando reproducción...", 22);
+      showWaitingOverlay(L().connectingPlayback, 22, !forceReload);
     }
 
     captureFreezeFrame();
@@ -5610,6 +4766,9 @@ export function renderCinemaPlayerHtml(params: {
 
     const startOffset = Number(snap.hls.startOffsetSec || 0);
     const localExpected = Math.max(0, liveExpectedTime(snap) - startOffset);
+    const minAvail = Number(snap.hls.minAvailableSec || startOffset);
+    const minLocalPos = minAvail > startOffset + 0.5 ? Math.max(0, (minAvail - startOffset) + 1.0) : 0;
+    const safeStartPosition = Math.max(localExpected >= 1.5 ? localExpected : 0, minLocalPos);
 
     if (snap.hls.directMediaUrl) {
       state.directPlayUrl = snap.hls.directMediaUrl;
@@ -5653,7 +4812,7 @@ export function renderCinemaPlayerHtml(params: {
         manifestLoadingRetryDelay: 250,
         levelLoadingMaxRetry: 10,
         levelLoadingRetryDelay: 250,
-        startPosition: localExpected >= 1.5 ? localExpected : 0,
+        startPosition: safeStartPosition,
         loader: createP2pLoaderClass()
       });
       state.hls = hls;
@@ -5676,11 +4835,11 @@ export function renderCinemaPlayerHtml(params: {
           if (localExpected > 0.2) {
             try { video.currentTime = localExpected; } catch {}
           }
-          updateWaitingProgress(75, "Cargando fotograma...");
+          updateWaitingProgress(75, L().loadingFrame);
           syncPlayStateUI();
           updateProgressUI();
         } else {
-          updateWaitingProgress(65, "Cargando primeros segmentos...");
+          updateWaitingProgress(65, L().loadingSegments);
           syncVideoToSnapshot(localExpected >= 4.0);
         }
         // Auto-select configured default subtitle if available, or refresh live embedded sub for new epoch
@@ -5691,6 +4850,7 @@ export function renderCinemaPlayerHtml(params: {
         }
       });
       hls.on(HlsCtor.Events.FRAG_BUFFERED, () => {
+        state.consecutiveFragErrors = 0;
         if (state.activeBarrier) {
           evaluateSyncBarrierProgress();
         } else if (state.rebuffering) {
@@ -5727,18 +4887,36 @@ export function renderCinemaPlayerHtml(params: {
         const detailsStr = String(data.details || "");
         if (!data.fatal && (detailsStr === "bufferStalledError" || detailsStr === "bufferNudgeOnStall")) {
           if (getBufferedAheadAt(video.currentTime || 0) < 1.0 && !state.rebuffering && !isBarrierLocked() && !(state.snapshot && state.snapshot.paused)) {
-            enterRebufferState("Cargando búfer...");
+            enterRebufferState(L().loadingBuf);
           } else {
             tryRecoverPlaybackStall();
           }
           return;
         }
         if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
+          const httpCode = Number(data.response && data.response.code) || 0;
+          const isFragErr = detailsStr === "fragLoadError" || detailsStr === "fragLoadTimeOut";
+          // Explicit 410 Gone means the segment was pruned from RAM -> re-anchor immediately (host) or jump to live (guest)!
+          if (isFragErr && httpCode === 410) {
+            if (canControl()) {
+              void requestSelfHealReanchor("pruned_410");
+            } else {
+              void syncStateFromServer(true);
+            }
+            return;
+          }
+          if (isFragErr && httpCode === 404) {
+            state.consecutiveFragErrors = (state.consecutiveFragErrors || 0) + 1;
+          }
           // If the host jumped/auto-recovered to a new epoch, old epoch segments/playlists return 404 — check /state for both host and guests
           const nowNetMs = Date.now();
           if (!state.lastNetStateSyncAtMs || nowNetMs - state.lastNetStateSyncAtMs >= 2500) {
             state.lastNetStateSyncAtMs = nowNetMs;
             void syncStateFromServer(!state.isHost);
+          }
+          if (isFragErr && httpCode === 404 && state.consecutiveFragErrors >= 3 && canControl() && !isBarrierLocked()) {
+            void requestSelfHealReanchor("frag_404");
+            return;
           }
         }
         if (!data.fatal) return;
@@ -5746,17 +4924,22 @@ export function renderCinemaPlayerHtml(params: {
           if (!state.rebuffering && !isBarrierLocked() && !(state.snapshot && state.snapshot.paused)) {
             enterRebufferState("Reconectando flujo...");
           }
-          if (netRecoveries < 8) {
+          if (netRecoveries < 6) {
             netRecoveries += 1;
             setTimeout(() => {
+              if (state.hls !== hls || state.sessionEnded || isBarrierLocked()) return;
               try {
                 if (!state.hlsManifestParsed && state.snapshot && state.snapshot.hls && state.snapshot.hls.ready) {
                   loadHlsForSnapshot(state.snapshot, true);
                 } else {
-                  hls.startLoad(-1);
+                  // Resume at current playback position (never -1, which resets to seg_00000 and hits pruned segments!)
+                  const curPos = Math.max(0, Number(video.currentTime || 0));
+                  hls.startLoad(curPos);
                 }
               } catch {}
-            }, 450);
+            }, 650);
+          } else if (canControl()) {
+            void requestSelfHealReanchor("fatal_net");
           }
         } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
           const details = String(data.details || "");
@@ -5858,6 +5041,7 @@ export function renderCinemaPlayerHtml(params: {
               }
               state.hls.startLoad(localTarget);
             }
+            if (waitingCard.style.display === "flex") startStallRecovery();
           }
         } catch {}
       } else if (Number.isFinite(video.duration) && localTarget <= Math.max(0, video.duration + 0.5)) {
@@ -5871,6 +5055,10 @@ export function renderCinemaPlayerHtml(params: {
       video.playbackRate = baseRate;
     }
 
+    if (forceJump && drift <= 1.2 && video.readyState >= 2 && !isBarrierLocked() && !state.rebuffering) {
+      clearWaitingCard(false);
+    }
+
     if (snap.paused && !video.paused) {
       try { video.pause(); } catch {}
     } else if (!snap.paused && video.paused) {
@@ -5878,7 +5066,7 @@ export function renderCinemaPlayerHtml(params: {
         video.muted = true;
         syncVolumeUI();
         video.play().catch(() => {});
-        showOsd("Haz clic en el vídeo para activar el sonido al " + Math.round((desiredVolume > 0.01 ? desiredVolume : 0.5) * 100) + "%", 2400);
+        showOsd(L().osdClickSound(Math.round((desiredVolume > 0.01 ? desiredVolume : 0.5) * 100)), 2400);
       });
     }
     syncPlayStateUI();
@@ -5896,6 +5084,7 @@ export function renderCinemaPlayerHtml(params: {
     const prevRev = Number((state.snapshot && state.snapshot.revision) || 0);
     const hadBarrier = Boolean(state.activeBarrier || (state.snapshot && state.snapshot.syncBarrier));
     state.snapshot = snap;
+    if (snap.health) updateStreamHealthUI(snap.health);
     if (Array.isArray(snap.viewerList)) {
       state.viewerList = snap.viewerList;
       if (viewerCountText) viewerCountText.textContent = String(Math.max(1, Number(snap.viewers || snap.viewerList.length || 1)));
@@ -5980,14 +5169,14 @@ export function renderCinemaPlayerHtml(params: {
       const res = await fetchRoomState(tok);
       if (res.status === 404 || res.status === 410) {
         const d = await res.json().catch(() => null);
-        closedReason = (d && (d.reason || d.error)) || "El host ha terminado la sesión.";
+        closedReason = (d && (d.reason || d.error)) || L().sessionEndedDefault;
       } else if (!res.ok) {
         return;
       } else {
         const snap = await res.json().catch(() => null);
         if (!snap) return;
         if (snap.closed) {
-          closedReason = snap.reason || "El host ha terminado la sesión.";
+          closedReason = snap.reason || L().sessionEndedDefault;
         } else if (!snap.token) {
           return;
         } else {
@@ -6017,7 +5206,7 @@ export function renderCinemaPlayerHtml(params: {
     const tdCopyBtn = document.getElementById("torrentDirectCopyBtn");
     const tdText = document.getElementById("torrentDirectText");
     if (tdText && state.snapshot && state.snapshot.media && state.snapshot.media.title) {
-      tdText.textContent = "«" + state.snapshot.media.title + "» está en modo Torrent Directo (sin túnel de vídeo). Únete desde Discord PC con el plugin CinemaCord para conectar al torrent y cargar OpenSubtitles sincronizados.";
+      tdText.textContent = L().tdRoomText(state.snapshot.media.title);
     }
     const magnet = state.snapshot && state.snapshot.media && state.snapshot.media.magnetUri;
     if (tdCopyBtn && magnet) {
@@ -6025,9 +5214,9 @@ export function renderCinemaPlayerHtml(params: {
       tdCopyBtn.onclick = async () => {
         try {
           await navigator.clipboard.writeText(magnet);
-          tdCopyBtn.textContent = "Magnet copiado ✓";
+          tdCopyBtn.textContent = L().tdCopiedBtn;
         } catch {
-          window.prompt("Copia el enlace Magnet:", magnet);
+          window.prompt(L().tdPrompt, magnet);
         }
       };
     }
@@ -6039,7 +5228,7 @@ export function renderCinemaPlayerHtml(params: {
   const tok = state.snapshot && state.snapshot.token;
   if (tok) {
     const esUrl = "/api/room/" + encodeURIComponent(tok) + "/events?viewerId=" + encodeURIComponent(state.viewerId)
-      + "&name=" + encodeURIComponent(state.viewerName || "Invitado")
+      + "&name=" + encodeURIComponent(state.viewerName || L().guest)
       + (state.viewerAvatar ? "&avatar=" + encodeURIComponent(state.viewerAvatar) : "")
       + (state.hostSecret ? "&host=" + encodeURIComponent(state.hostSecret) : "");
     const es = new EventSource(esUrl);
@@ -6053,8 +5242,9 @@ export function renderCinemaPlayerHtml(params: {
     es.addEventListener("hb", ev => {
       state.lastSseEventAtMs = Date.now();
       try {
-        if (state.isHost) return;
         const d = JSON.parse(ev.data);
+        if (d && d.health) updateStreamHealthUI(d.health);
+        if (state.isHost) return;
         const curRev = Number((state.snapshot && state.snapshot.revision) || 0);
         if (d && ((typeof d.epoch === "number" && d.epoch !== state.epochLoaded) || (typeof d.rev === "number" && d.rev !== curRev))) {
           void syncStateFromServer(true);
@@ -6077,7 +5267,7 @@ export function renderCinemaPlayerHtml(params: {
               try { state.hls.stopLoad(); } catch {}
             }
           }
-          showWaitingOverlay("Saltando a " + fmtTime(sec) + " · limpiando caché...", 14);
+          showWaitingOverlay("Saltando a " + fmtTime(sec) + " · limpiando caché...", 14, true);
           updateHostLockUI(false);
           syncPlayStateUI();
           updateProgressUI(sec);
@@ -6093,7 +5283,7 @@ export function renderCinemaPlayerHtml(params: {
           state.activeBarrier.readyCount = Number(d.readyCount || 0);
           state.activeBarrier.totalCount = Math.max(1, Number(d.totalCount || 1));
           if (state.activeBarrier.readySent) {
-            updateWaitingProgress(96, "Sincronizando espectadores (" + state.activeBarrier.readyCount + "/" + state.activeBarrier.totalCount + ")...");
+            updateWaitingProgress(96, L().barrierSyncing(state.activeBarrier.readyCount, state.activeBarrier.totalCount));
           }
         }
       } catch {}
@@ -6154,7 +5344,7 @@ export function renderCinemaPlayerHtml(params: {
 
     es.addEventListener("peer_join", ev => {
       try {
-        const { viewerId: pid, isHost: peerIsHost, viewers, viewerList } = JSON.parse(ev.data);
+        const { viewerId: pid, name, avatar, isHost: peerIsHost, viewers, viewerList } = JSON.parse(ev.data);
         if (Array.isArray(viewerList)) state.viewerList = viewerList;
         if (typeof viewers === "number" && state.snapshot) {
           state.snapshot.viewers = viewers;
@@ -6163,6 +5353,7 @@ export function renderCinemaPlayerHtml(params: {
         if (viewersFloat && viewersFloat.classList.contains("open")) renderViewersFloat();
         if (pid && peerIsHost) state.hostPeerId = pid;
         if (pid) void ensurePeerConnection(pid, state.viewerId < pid, Boolean(peerIsHost));
+        showHostJoinToast({ viewerId: pid, name, avatar, isHost: Boolean(peerIsHost) });
         emitPresenceUpdate(true);
       } catch {}
     });
@@ -6205,7 +5396,7 @@ export function renderCinemaPlayerHtml(params: {
 
     es.addEventListener("closed", ev => {
       if (state.isHost) return;
-      let reason = "El host ha terminado la sesión.";
+      let reason = L().sessionEndedDefault;
       try {
         const d = JSON.parse(ev.data || "{}");
         if (d && d.reason) reason = String(d.reason);
@@ -6261,6 +5452,7 @@ export function renderCinemaPlayerHtml(params: {
     // Periodic drift alignment + Host authoritative tick (only poll /state when SSE is disconnected)
     syncIntervalId = setInterval(() => {
       if (state.sessionEnded || !state.snapshot || !state.snapshot.hls || !state.snapshot.hls.ready) return;
+      updateStreamHealthUI(null);
       emitPresenceUpdate(false);
       if (state.isHost) {
         if (!video.paused) sendHostTick(false);
@@ -6277,10 +5469,7 @@ export function renderCinemaPlayerHtml(params: {
   }
 
   // Boot initial stream
+  if (state.snapshot && state.snapshot.health) updateStreamHealthUI(state.snapshot.health);
   updateHostLockUI(false);
   loadHlsForSnapshot(state.snapshot);
 })();
-</script>
-</body>
-</html>`;
-}

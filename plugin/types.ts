@@ -135,14 +135,28 @@ export interface HlsSessionInfo {
     videoPixFmt?: string;
     directMediaUrl?: string | null;
     startOffsetSec: number;
+    minAvailableSec?: number;
     durationSec: number;
     width: number;
     height: number;
     bitrateBps: number;
     audioTracks: AudioTrackMeta[];
     subtitleTracks: SubtitleTrackMeta[];
+    endingStartSec?: number | null;
     ready: boolean;
     error?: string | null;
+}
+
+export interface NextEpisodeInfo {
+    id: string;
+    imdbId?: string;
+    seriesName?: string;
+    season: number;
+    episode: number;
+    label: string;
+    title?: string;
+    stremioUrl?: string;
+    localPath?: string;
 }
 
 export interface CinemaMediaInfo {
@@ -162,6 +176,7 @@ export interface CinemaMediaInfo {
     infoHash?: string;
     fileIdx?: number;
     trackers?: string[];
+    nextEpisode?: NextEpisodeInfo | null;
 }
 
 export interface SyncBarrierState {
@@ -178,6 +193,15 @@ export interface ViewerProfile {
     name: string;
     avatar?: string;
     isHost: boolean;
+}
+
+export interface StreamHealthInfo {
+    status: "ok" | "bad";
+    reason?: "torrent_no_peers" | "torrent_slow" | "tunnel_crowded" | "buffer_low" | null;
+    bufferAheadSec: number;
+    torrentPeers: number;
+    torrentSpeedBps: number;
+    tunnelViewers: number;
 }
 
 export interface CinemaRoomSnapshot {
@@ -200,6 +224,7 @@ export interface CinemaRoomSnapshot {
     allowAllControl: boolean;
     p2pEnabled: boolean;
     syncBarrier?: SyncBarrierState | null;
+    health?: StreamHealthInfo | null;
     serverNowMs: number;
 }
 

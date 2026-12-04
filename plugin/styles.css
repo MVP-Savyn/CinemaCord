@@ -175,7 +175,7 @@
 
 .cc-activity-tile.maximized {
     position: fixed !important;
-    z-index: 95 !important;
+    z-index: 9700 !important;
     border-radius: 12px;
     flex: none !important;
     min-width: 0 !important;
@@ -243,19 +243,32 @@
 .cc-pip-handle.se { bottom: 0; right: 0; cursor: nwse-resize; }
 .cc-pip-handle.se::after { bottom: 4px; right: 4px; border-bottom: 2px solid rgba(255, 255, 255, 0.85); border-right: 2px solid rgba(255, 255, 255, 0.85); border-bottom-right-radius: 3px; }
 
-/* Self-tile substitution mode (leaves Discord's native call grid completely intact) */
+/* Self-tile substitution mode (true DOM child inside Discord's native tile: 0px drift ever) */
 [data-cc-self-replaced="1"] {
     position: relative !important;
+    overflow: hidden !important;
+    background: #000000 !important;
 }
 
 [data-cc-self-replaced="1"] > :not(#cc-activity-tile) {
+    visibility: hidden !important;
     opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+[data-cc-self-hidden="1"] {
+    opacity: 0 !important;
+    visibility: hidden !important;
     pointer-events: none !important;
 }
 
 .cc-activity-tile.cc-self-slot {
     position: absolute !important;
     inset: 0 !important;
+    left: 0 !important;
+    top: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
     width: 100% !important;
     height: 100% !important;
     min-width: 0 !important;
@@ -267,6 +280,17 @@
     z-index: 25 !important;
     margin: 0 !important;
     background: #000000 !important;
+    box-shadow: none !important;
+}
+
+.cc-activity-tile.cc-grid-slot {
+    position: relative !important;
+    left: auto !important;
+    top: auto !important;
+    border-radius: 10px !important;
+    background: #000000 !important;
+    box-shadow: none !important;
+    z-index: 25 !important;
 }
 
 .cc-pip-capture-shield {
@@ -889,14 +913,149 @@
 }
 
 .cc-activity-loading {
+    position: relative;
     width: 100%;
     height: 100%;
     min-height: 160px;
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(10, 11, 18, 0.72);
+    padding: 24px;
+    box-sizing: border-box;
+    overflow: hidden;
+    background: #07060d;
+    --load-pct: 14%;
+}
+
+.cc-tile-load-bg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    filter: brightness(0.32) saturate(1.05);
+    transform: scale(1.03);
+    transition: opacity 280ms ease;
+    pointer-events: none;
+    user-select: none;
+}
+
+.cc-tile-load-bg.visible {
+    opacity: 1;
+}
+
+.cc-tile-load-cancel {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 3;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(10, 10, 18, 0.56);
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     backdrop-filter: blur(8px);
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, color 140ms ease;
+}
+
+.cc-tile-load-cancel:hover {
+    background: rgba(239, 68, 68, 0.78);
+    color: #ffffff;
+    transform: scale(1.08);
+}
+
+.cc-tile-loader-brand {
+    position: relative;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    max-width: min(74%, 480px);
+    max-height: min(32%, 155px);
+    min-height: 44px;
+    text-align: center;
+    pointer-events: none;
+}
+
+.cc-tile-logo-wrap {
+    position: relative;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+    max-height: 100%;
+}
+
+.cc-tile-logo-wrap.visible {
+    display: inline-flex;
+}
+
+.cc-tile-logo-base {
+    display: block;
+    max-width: min(68vw, 440px);
+    max-height: 130px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    opacity: 0.22;
+    filter: grayscale(20%);
+    user-select: none;
+}
+
+.cc-tile-logo-fill {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    max-width: min(68vw, 440px);
+    max-height: 130px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    opacity: 1;
+    filter: brightness(1.1);
+    clip-path: inset(0 calc(100% - var(--load-pct, 14%)) 0 0);
+    will-change: clip-path;
+    transition: clip-path 240ms linear;
+    user-select: none;
+}
+
+.cc-tile-title-wrap {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    font-size: clamp(18px, 3.2vw, 36px);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    text-transform: uppercase;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+}
+
+.cc-tile-title-wrap.hidden {
+    display: none;
+}
+
+.cc-tile-title-mask {
+    display: block;
+    word-break: break-word;
+    color: transparent;
+    background-image: linear-gradient(
+        90deg,
+        #ffffff 0%,
+        #ffffff var(--load-pct, 14%),
+        rgba(255, 255, 255, 0.22) var(--load-pct, 14%),
+        rgba(255, 255, 255, 0.22) 100%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
 }
 
 .cc-tile-spinner {

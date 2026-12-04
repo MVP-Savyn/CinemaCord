@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.1.0)"
+        description: "Release version (e.g. 0.3.0)"
         required: false
-        default: "0.1.0"
+        default: "0.3.0"
 
 permissions:
   contents: write
@@ -22,9 +22,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install dependencies & build addon-dist
+      - name: Install dependencies & build addon-dist + watch assets
         run: |
           npm ci --ignore-scripts
+          npm run build:watch
           npm run build:addon
       - name: Package CinemaCord-Addon.zip
         run: |
@@ -37,8 +38,82 @@ jobs:
             release-out/addon-dist
             release-out/zips/CinemaCord-Addon.zip
 
+  build-daemon-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Build watch assets & cinemacord-daemon.exe
+        run: |
+          npm ci --ignore-scripts
+          npm run build:daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-windows
+          path: release-out/addon-dist/bin/cinemacord-daemon.exe
+
+  build-daemon-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Build Universal macOS cinemacord-daemon (arm64 + x86_64)
+        run: |
+          npm ci --ignore-scripts
+          npm run build:watch
+          cargo build --release --manifest-path daemon/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path daemon/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p release-out/addon-dist/bin
+          lipo -create \
+            daemon/target/aarch64-apple-darwin/release/cinemacord-daemon \
+            daemon/target/x86_64-apple-darwin/release/cinemacord-daemon \
+            -output release-out/addon-dist/bin/cinemacord-daemon
+          chmod 755 release-out/addon-dist/bin/cinemacord-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-macos
+          path: release-out/addon-dist/bin/cinemacord-daemon
+
+  build-daemon-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Build Linux cinemacord-daemon
+        run: |
+          npm ci --ignore-scripts
+          npm run build:daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-linux
+          path: release-out/addon-dist/bin/cinemacord-daemon
+
   build-windows:
-    needs: build-addon
+    needs: [build-addon, build-daemon-windows]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,6 +121,10 @@ jobs:
         with:
           name: addon-dist
           path: release-out
+      - uses: actions/download-artifact@v4
+        with:
+          name: daemon-windows
+          path: release-out/addon-dist/bin
       - name: Fetch official Vencord & Equicord desktop bundles
         run: node addon/fetch-clients.mjs
       - name: Build Windows Installer (.exe) with Inno Setup 6
@@ -55,7 +134,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = "${{ github.event.inputs.version || '0.1.0' }}"
+          $ver = "${{ github.event.inputs.version || '0.3.0' }}"
           if ("${{ github.ref_name }}".StartsWith("v")) {
             $ver = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -66,7 +145,7 @@ jobs:
           path: release-out/CinemaCord-Installer.exe
 
   build-macos:
-    needs: build-addon
+    needs: [build-addon, build-daemon-macos]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,13 +153,17 @@ jobs:
         with:
           name: addon-dist
           path: release-out
+      - uses: actions/download-artifact@v4
+        with:
+          name: daemon-macos
+          path: release-out/addon-dist/bin
       - name: Fetch official Vencord & Equicord desktop bundles
         run: node addon/fetch-clients.mjs
       - name: Build macOS .pkg Installer
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-${{ github.event.inputs.version || '0.1.0' }}}"
-          chmod +x installer/macos/build-macos-pkg.sh installer/macos/postinstall
+          VER="${VER:-${{ github.event.inputs.version || '0.3.0' }}}"
+          chmod +x installer/macos/build-macos-pkg.sh installer/macos/postinstall release-out/addon-dist/bin/cinemacord-daemon
           ./installer/macos/build-macos-pkg.sh "$VER" "release-out/addon-dist" "release-out/clients-dist"
       - uses: actions/upload-artifact@v4
         with:
@@ -88,7 +171,7 @@ jobs:
           path: release-out/macos/CinemaCord-macOS-Installer.pkg
 
   build-linux:
-    needs: build-addon
+    needs: [build-addon, build-daemon-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,13 +179,17 @@ jobs:
         with:
           name: addon-dist
           path: release-out
+      - uses: actions/download-artifact@v4
+        with:
+          name: daemon-linux
+          path: release-out/addon-dist/bin
       - name: Install rpmbuild
         run: sudo apt-get update && sudo apt-get install -y rpm
       - name: Build Linux .deb and .rpm packages
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-${{ github.event.inputs.version || '0.1.0' }}}"
-          chmod +x installer/linux/build-linux-pkgs.sh installer/linux/install.sh
+          VER="${VER:-${{ github.event.inputs.version || '0.3.0' }}}"
+          chmod +x installer/linux/build-linux-pkgs.sh installer/linux/install.sh release-out/addon-dist/bin/cinemacord-daemon
           ./installer/linux/build-linux-pkgs.sh "$VER" "release-out/addon-dist"
       - uses: actions/upload-artifact@v4
         with:

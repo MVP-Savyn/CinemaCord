@@ -1,36 +1,31 @@
 /**
- * Dev standalone runner for CinemaCord.
+ * Dev standalone runner for CinemaCord v0.3.0 (Rust sidecar).
  * Usage:
  *   npm run dev:server -- "C:\path\to\movie.mkv"
- *   npm run dev:server -- "http://127.0.0.1:11470/<infoHash>/0"
  */
-import { ensureCinemaHttpServer, roomManager, shutdownCinemaServer } from "../plugin/nativeServer.ts";
+import { spawn } from "node:child_process";
+import * as path from "node:path";
+import * as fs from "node:fs";
 
 const sourceArg = process.argv[2];
-
-async function main() {
-    const { port } = await ensureCinemaHttpServer(4173);
-    const room = roomManager.createOrGetActiveRoom("Host");
-
-    console.log(`\n🎬 CinemaCord Dev Server listo en http://127.0.0.1:${port}`);
-    console.log(`   Host URL : http://127.0.0.1:${port}/cinema/${room.token}?host=${room.hostSecret}`);
-    console.log(`   Guest URL: http://127.0.0.1:${port}/cinema/${room.token}\n`);
-
-    if (sourceArg) {
-        console.log(`⏳ Iniciando pipeline HLS/fMP4 compartido para: ${sourceArg}`);
-        const snap = await roomManager.startDirectSource(room, sourceArg.split(/[\\/]/).pop() || "CinemaCord Test", sourceArg);
-        console.log(`✅ Pipeline listo! Modo=${snap.hls?.mode}, Encoder=${snap.hls?.encoder}, AudioTracks=${snap.hls?.audioTracks.length}, SubTracks=${snap.hls?.subtitleTracks.length}`);
-    } else {
-        console.log("ℹ️  Pasa una ruta de vídeo local o URL de Stremio como argumento para iniciar el stream HLS.");
-    }
+const exe = process.platform === "win32" ? "cinemacord-daemon.exe" : "cinemacord-daemon";
+const candidates = [
+    path.resolve("release-out", "addon-dist", "bin", exe),
+    path.resolve("daemon", "target", "release", exe),
+    path.resolve("daemon", "target", "debug", exe)
+];
+const bin = candidates.find(p => fs.existsSync(p));
+if (!bin) {
+    console.error("cinemacord-daemon no compilado aún. Ejecuta primero: npm run build:daemon");
+    process.exit(1);
 }
 
+const args = ["--port", "4173", "--control-port", "4174"];
+if (sourceArg) args.push("--dev-media", sourceArg);
+
+const child = spawn(bin, args, { stdio: "inherit" });
 process.on("SIGINT", () => {
-    shutdownCinemaServer();
+    try { child.kill("SIGTERM"); } catch {}
     process.exit(0);
 });
-
-main().catch(err => {
-    console.error("Error iniciando dev server:", err);
-    process.exit(1);
-});
+child.on("exit", code => process.exit(code ?? 0));

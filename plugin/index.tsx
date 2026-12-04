@@ -5,8 +5,11 @@ import { copyWithToast, getCurrentChannel, sendMessage } from "@utils/discord";
 import definePlugin, { IconComponent } from "@utils/types";
 import { React, showToast, UserStore } from "@webpack/common";
 
-import { settings } from "./settings";
-import type { CinemaRoomSnapshot, CloudflareAuthState, StreamShareMode, StremioServerStatus, TunnelState } from "./types";
+import { getInitialPluginLang, PLUGIN_STRINGS, type PluginLang, SETTINGS_I18N } from "./i18n";
+import { applySettingsLocale, getPluginLang, onPluginLanguageChange, settings } from "./settings";
+import type { CinemaRoomSnapshot, StreamShareMode, StremioServerStatus, TunnelState } from "./types";
+
+const t = () => PLUGIN_STRINGS[getPluginLang()];
 
 const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?/i;
 
@@ -38,27 +41,18 @@ type NativeApi = {
         enableP2pSwarm?: boolean;
         savedVolumePercent?: number;
     }) => Promise<{ ok: boolean; }>;
-    openExternalStremioWindow: (hostName: string, ensurePublicTunnel?: boolean, streamMode?: StreamShareMode) => Promise<{ ok: boolean; }>;
+    openExternalStremioWindow: (hostName: string, ensurePublicTunnel?: boolean, streamMode?: StreamShareMode, targetUrl?: string) => Promise<{ ok: boolean; }>;
     pickLocalMediaFile: () => Promise<{ filePath: string; filename: string; } | null>;
     startCinemaFromLocalFile: (hostName: string, filePath: string, ensurePublicTunnel?: boolean) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
     startCinemaFromUrl: (hostName: string, payload: { sourceUrl: string; title?: string; }, ensurePublicTunnel?: boolean, streamMode?: StreamShareMode) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
     joinTorrentDirectRoom: (viewerName: string, roomUrl: string) => Promise<{ snapshot: CinemaRoomSnapshot; }>;
     closeViewerMirror: () => Promise<{ ok: boolean; }>;
     pollBridgeEvents: (afterSeq: number) => Promise<BridgeEventEntry[]>;
+    getLaunchTelemetry: () => Promise<import("./types").LaunchTelemetry>;
+    cancelLaunch: () => Promise<{ ok: boolean; }>;
     getStatus: () => Promise<{ stremio: StremioServerStatus; tunnel: TunnelState; activeRoom: CinemaRoomSnapshot | null; hostSecret: string | null; }>;
     fetchPosterImage: (posterUrl?: string) => Promise<{ base64: string; mime: string; filename: string; } | null>;
     closeCinemaSession: () => Promise<{ ok: boolean; }>;
-    startCloudflareLogin: () => Promise<{ ok: boolean; loginUrl?: string | null; alreadyLoggedIn?: boolean; error?: string | null; }>;
-    getCloudflareAuthState: () => Promise<CloudflareAuthState>;
-    setCloudflareTunnelConfig: (name: string, hostname: string) => Promise<{ ok: boolean; }>;
-    getStremioServiceInstallInfo: () => Promise<{
-        installed: boolean;
-        running: boolean;
-        platform: string;
-        shellLabel: string;
-        command: string;
-        releasesUrl: string;
-    }>;
     openPipPopoutWindow: (url: string, opts?: {
         x?: number;
         y?: number;
@@ -67,6 +61,7 @@ type NativeApi = {
         aspectRatio?: number;
         title?: string;
         showNetworkHud?: boolean;
+        uiLang?: PluginLang;
         turnConfig?: { urls: string; username?: string; credential?: string; } | null;
         subtitlePrefs?: { defaultLang: string; priority1: string; priority2: string; disableOnPriority1Audio?: boolean; } | null;
     }) => Promise<{ ok: boolean; }>;
@@ -98,7 +93,7 @@ function getCurrentDiscordProfile(): { name: string; avatar: string; } {
         avatar?: string | null;
         getAvatarURL?: (guildId?: string, size?: number, canAnimate?: boolean) => string;
     } | undefined;
-    const name = String(user?.globalName || user?.username || "Invitado").trim().slice(0, 42) || "Invitado";
+    const name = String(user?.globalName || user?.username || t().guest).trim().slice(0, 42) || t().guest;
     let avatar = "";
     try {
         if (typeof user?.getAvatarURL === "function") {
@@ -119,9 +114,7 @@ function getCurrentDiscordProfile(): { name: string; avatar: string; } {
 }
 
 const SAVED_VOLUME_STORAGE_KEY = "cinemacord_saved_volume";
-const SAVED_STREAM_MODE_STORAGE_KEY = "cinemacord_stream_mode";
 let cachedSavedVolume: number | null = null;
-let cachedHostStreamMode: StreamShareMode | null = null;
 let saveVolumeNativeTimer: number | null = null;
 
 function getSavedPlayerVolume(): number {
@@ -157,29 +150,6 @@ function setSavedPlayerVolume(vol: number, persistToNative = true) {
     }
 }
 
-function getHostStreamMode(): StreamShareMode {
-    if (cachedHostStreamMode === "tunnel" || cachedHostStreamMode === "torrent-direct") {
-        return cachedHostStreamMode;
-    }
-    try {
-        const raw = window.localStorage?.getItem(SAVED_STREAM_MODE_STORAGE_KEY);
-        if (raw === "tunnel" || raw === "torrent-direct") {
-            cachedHostStreamMode = raw;
-            return raw;
-        }
-    } catch {}
-    return "tunnel";
-}
-
-function setHostStreamMode(mode: StreamShareMode, persistToNative = true) {
-    const next: StreamShareMode = mode === "torrent-direct" ? "torrent-direct" : "tunnel";
-    cachedHostStreamMode = next;
-    try { window.localStorage?.setItem(SAVED_STREAM_MODE_STORAGE_KEY, next); } catch {}
-    if (persistToNative) {
-        void getNative()?.setRuntimeOptions?.({ streamMode: next }).catch(() => {});
-    }
-}
-
 function getSubtitlePrefs(): { defaultLang: string; priority1: string; priority2: string; disableOnPriority1Audio: boolean; } {
     return {
         defaultLang: String(settings.store.defaultSubtitleLanguage || "off"),
@@ -196,6 +166,7 @@ function appendViewerProfileParams(rawUrl: string, includeSavedVolume = false): 
         const subPrefs = getSubtitlePrefs();
         if (prof.name) u.searchParams.set("vn", prof.name);
         if (prof.avatar) u.searchParams.set("va", prof.avatar);
+        u.searchParams.set("lang", getPluginLang());
         u.searchParams.set("subdef", subPrefs.defaultLang);
         u.searchParams.set("subp1", subPrefs.priority1);
         u.searchParams.set("subp2", subPrefs.priority2);
@@ -325,8 +296,9 @@ async function updateCinemaRichPresence(payload: PresencePayload, force = false)
     const largeImage = await resolveRpcPosterAsset(poster);
     if (!activityState.joined || !settings.store.enableRichPresence) return;
 
-    const viewerText = viewers === 1 ? "Viendo 1 persona" : `Viendo ${viewers} personas`;
-    const stateText = paused ? `${viewerText} · En pausa` : viewerText;
+    const s = t();
+    const viewerText = viewers === 1 ? s.rpcViewersOne : s.rpcViewersMany(viewers);
+    const stateText = paused ? `${viewerText}${s.rpcPausedSuffix}` : viewerText;
 
     const activity: Record<string, any> = {
         application_id: CINEMACORD_RPC_APP_ID,
@@ -357,7 +329,7 @@ async function updateCinemaRichPresence(payload: PresencePayload, force = false)
     }
 
     if (joinUrl) {
-        activity.buttons = ["Entrar a CinemaCord"];
+        activity.buttons = [s.rpcJoinBtn];
         activity.metadata = {
             button_urls: [joinUrl]
         };
@@ -399,7 +371,7 @@ function resolveNativeFilePath(file: File): string | null {
 async function launchLocalFileInCall(filePath: string, trigger: "chat" | "voice" = "voice") {
     const native = getNative();
     if (!native?.startCinemaFromLocalFile) {
-        try { showToast?.("CinemaCord: función nativa de archivo local no disponible."); } catch {}
+        try { showToast?.(t().toastLocalUnavailable); } catch {}
         return;
     }
     captureActiveChatTargets(trigger);
@@ -414,14 +386,11 @@ async function launchLocalFileInCall(filePath: string, trigger: "chat" | "voice"
     try {
         void native.setRuntimeOptions?.({
             allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+            streamMode: "tunnel",
             languagePriority1: String(settings.store.languagePriority1 || "Español"),
             languagePriority2: String(settings.store.languagePriority2 || "English"),
             enableP2pSwarm: settings.store.enableP2pSwarm !== false
         }).catch(() => {});
-        void native.setCloudflareTunnelConfig?.(
-            settings.store.cloudflareTunnelName || "",
-            settings.store.cloudflareHostname || ""
-        ).catch(() => {});
         const res = await native.startCinemaFromLocalFile(
             getHostDisplayName(),
             filePath,
@@ -436,15 +405,15 @@ async function launchLocalFileInCall(filePath: string, trigger: "chat" | "voice"
     } catch (err) {
         activityState.loading = false;
         ensureTileMountAndRender();
-        const msg = err instanceof Error ? err.message : "No se pudo compartir ese archivo local.";
-        try { showToast?.(`Error en CinemaCord: ${msg}`); } catch {}
+        const msg = err instanceof Error ? err.message : t().toastLocalShareErr;
+        try { showToast?.(`${t().toastErrorPrefix}${msg}`); } catch {}
     }
 }
 
 async function pickAndLaunchLocalFile(trigger: "chat" | "voice" = "voice") {
     const native = getNative();
     if (!native?.pickLocalMediaFile) {
-        try { showToast?.("CinemaCord: selector nativo no disponible."); } catch {}
+        try { showToast?.(t().toastPickerUnavailable); } catch {}
         return;
     }
     const picked = await native.pickLocalMediaFile();
@@ -452,29 +421,23 @@ async function pickAndLaunchLocalFile(trigger: "chat" | "voice" = "voice") {
     await launchLocalFileInCall(picked.filePath, trigger);
 }
 
-function openNativeStremio(trigger: "chat" | "voice" = "chat", streamMode?: StreamShareMode) {
+function openNativeStremio(trigger: "chat" | "voice" = "chat") {
     const native = getNative();
     if (!native) return;
-    const chosenMode: StreamShareMode = streamMode || getHostStreamMode();
-    setHostStreamMode(chosenMode, false);
     captureActiveChatTargets(trigger);
     void native.setRuntimeOptions?.({
         allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
-        streamMode: chosenMode,
+        streamMode: "tunnel",
         languagePriority1: String(settings.store.languagePriority1 || "Español"),
         languagePriority2: String(settings.store.languagePriority2 || "English"),
         enableP2pSwarm: settings.store.enableP2pSwarm !== false
     }).catch(() => {});
-    void native.setCloudflareTunnelConfig?.(
-        settings.store.cloudflareTunnelName || "",
-        settings.store.cloudflareHostname || ""
-    ).catch(() => {});
 
-    // Open integrated Stremio Web window (captures playback automatically via addon-preload.js)
+    // Open integrated Stremio Web window (host always streams over Cloudflare Tunnel; clients may opt into Direct P2P)
     void native.openExternalStremioWindow?.(
         getHostDisplayName(),
         true,
-        chosenMode
+        "tunnel"
     ).catch(() => {});
 }
 
@@ -483,117 +446,6 @@ const MODE_ICONS = {
     torrent: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"/></svg>',
     local: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>'
 };
-
-let cfAuthPollTimer: number | null = null;
-
-function describeCloudflareAuth(st: CloudflareAuthState | null): string {
-    if (!st?.installed) return "cloudflared no instalado · se descargará al iniciar el túnel";
-    if (!st.loggedIn) return "Sin cuenta · se usará un enlace trycloudflare.com";
-    const name = String(settings.store.cloudflareTunnelName || "").trim();
-    const host = String(settings.store.cloudflareHostname || "").trim();
-    if (name && host) return `Túnel autenticado · ${name} → ${host}`;
-    return "Cuenta conectada · configura nombre y dominio en Ajustes para URL fija";
-}
-
-function createCloudflareAuthRow(): HTMLElement {
-    const row = document.createElement("div");
-    row.className = "cc-cf-row";
-
-    const dot = document.createElement("span");
-    dot.className = "cc-cf-dot";
-
-    const info = document.createElement("div");
-    info.className = "cc-cf-info";
-
-    const label = document.createElement("div");
-    label.className = "cc-cf-label";
-    label.textContent = "Cloudflare";
-
-    const sub = document.createElement("div");
-    sub.className = "cc-cf-sub";
-    sub.textContent = "Comprobando cuenta…";
-
-    info.append(label, sub);
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "cc-cf-btn";
-    btn.textContent = "Iniciar sesión";
-
-    const apply = (st: CloudflareAuthState | null) => {
-        sub.textContent = describeCloudflareAuth(st);
-        dot.classList.toggle("on", Boolean(st?.loggedIn));
-        dot.classList.toggle("pending", Boolean(st?.pending));
-        btn.disabled = Boolean(st?.loggedIn || st?.pending);
-        btn.textContent = st?.loggedIn ? "Conectado ✓" : st?.pending ? "Esperando…" : "Iniciar sesión";
-    };
-
-    const refresh = async () => {
-        try {
-            const st = await getNative()?.getCloudflareAuthState?.();
-            apply(st ?? null);
-            return st ?? null;
-        } catch {
-            return null;
-        }
-    };
-
-    btn.onclick = async () => {
-        const native = getNative();
-        if (!native?.startCloudflareLogin) {
-            try { showToast?.("CinemaCord: login de Cloudflare no disponible en esta build."); } catch {}
-            return;
-        }
-        btn.disabled = true;
-        btn.textContent = "Abriendo…";
-        try {
-            const res = await native.startCloudflareLogin();
-            if (!res?.ok) {
-                sub.textContent = res?.error || "No se pudo iniciar cloudflared login.";
-                try { showToast?.(`Cloudflare: ${sub.textContent}`); } catch {}
-                btn.disabled = false;
-                btn.textContent = "Reintentar";
-                return;
-            }
-            if (res.alreadyLoggedIn) {
-                await refresh();
-                try { showToast?.("Cloudflare ya está conectado ✓"); } catch {}
-                return;
-            }
-            if (res.loginUrl) {
-                try {
-                    copyWithToast(res.loginUrl, "Enlace de autorización de Cloudflare copiado. Ábrelo si el navegador no se abrió.");
-                } catch {}
-            }
-            sub.textContent = "Esperando autorización en el navegador…";
-            btn.textContent = "Esperando…";
-            if (cfAuthPollTimer !== null) window.clearInterval(cfAuthPollTimer);
-            const startedAt = Date.now();
-            cfAuthPollTimer = window.setInterval(async () => {
-                const st = await refresh();
-                if (st?.loggedIn) {
-                    if (cfAuthPollTimer !== null) window.clearInterval(cfAuthPollTimer);
-                    cfAuthPollTimer = null;
-                    try { showToast?.("Cloudflare conectado ✓ Ya puedes usar un túnel autenticado."); } catch {}
-                } else if (Date.now() - startedAt > 5 * 60_000) {
-                    if (cfAuthPollTimer !== null) window.clearInterval(cfAuthPollTimer);
-                    cfAuthPollTimer = null;
-                    sub.textContent = "La autorización caducó. Pulsa Reintentar.";
-                    btn.disabled = false;
-                    btn.textContent = "Reintentar";
-                }
-            }, 2500);
-        } catch (err) {
-            sub.textContent = err instanceof Error ? err.message : "Error iniciando sesión en Cloudflare.";
-            btn.disabled = false;
-            btn.textContent = "Reintentar";
-        }
-    };
-
-    void refresh();
-    row.append(dot, info, btn);
-    return row;
-}
 
 async function stopCurrentCinemaSession() {
     clearCinemaRichPresence();
@@ -623,6 +475,7 @@ async function stopCurrentCinemaSession() {
 }
 
 function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
+    const s = t();
     document.getElementById("cc-url-modal-backdrop")?.remove();
     const backdrop = document.createElement("div");
     backdrop.id = "cc-url-modal-backdrop";
@@ -634,11 +487,7 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
 
     const title = document.createElement("div");
     title.className = "cc-url-modal-title";
-    title.textContent = "¿Qué quieres compartir?";
-
-    const desc = document.createElement("p");
-    desc.className = "cc-url-modal-desc";
-    desc.textContent = "Elige la fuente del vídeo y si quieres activar P2P directo o transmitir por Túnel Cloudflare.";
+    title.textContent = s.showtimeTitle;
 
     const grid = document.createElement("div");
     grid.className = "cc-mode-grid";
@@ -702,83 +551,33 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
         return btn;
     };
 
-    let p2pDirectEnabled = getHostStreamMode() === "torrent-direct";
-
     const optStremio = makeCard({
         iconSvg: MODE_ICONS.torrent,
         accent: "torrent",
-        titleText: "Stremio (ventana integrada)",
-        badgeText: "Catálogo online",
-        descText: p2pDirectEnabled
-            ? "Busca películas y series en Stremio Web. Los espectadores se conectarán por P2P directo (torrent)."
-            : "Busca películas y series en Stremio Web. Se transmitirá por túnel Cloudflare.",
+        titleText: s.stremioCardTitle,
+        badgeText: s.stremioCardBadge,
+        descText: s.stremioCardDesc,
         onClick: () => {
             closeModal();
-            openNativeStremio(trigger, p2pDirectEnabled ? "torrent-direct" : "tunnel");
+            openNativeStremio(trigger);
         }
     });
 
     const optLocal = makeCard({
         iconSvg: MODE_ICONS.local,
         accent: "best",
-        titleText: "Archivo local",
-        badgeText: "Tu PC",
-        descText: "Selecciona un vídeo de tu ordenador. Los espectadores lo verán por túnel Cloudflare.",
+        titleText: s.localCardTitle,
+        badgeText: s.localCardBadge,
+        descText: s.localCardDesc,
         onClick: () => {
             closeModal();
             void pickAndLaunchLocalFile(trigger);
         }
     });
 
-    const p2pRow = document.createElement("div");
-    p2pRow.className = "cc-cf-row cc-p2p-row";
-
-    const p2pDot = document.createElement("span");
-    p2pDot.className = "cc-cf-dot";
-
-    const p2pInfo = document.createElement("div");
-    p2pInfo.className = "cc-cf-info";
-
-    const p2pLabel = document.createElement("div");
-    p2pLabel.className = "cc-cf-label";
-    p2pLabel.textContent = "Habilitar P2P directo";
-
-    const p2pSub = document.createElement("div");
-    p2pSub.className = "cc-cf-sub";
-    p2pInfo.append(p2pLabel, p2pSub);
-
-    const p2pToggleBtn = document.createElement("button");
-    p2pToggleBtn.type = "button";
-    p2pToggleBtn.className = "cc-p2p-toggle";
-    p2pToggleBtn.setAttribute("role", "switch");
-
-    const syncP2pToggleUi = () => {
-        p2pDot.classList.toggle("on", p2pDirectEnabled);
-        p2pToggleBtn.classList.toggle("on", p2pDirectEnabled);
-        p2pToggleBtn.setAttribute("aria-checked", p2pDirectEnabled ? "true" : "false");
-        p2pToggleBtn.textContent = p2pDirectEnabled ? "P2P activado" : "Usar P2P";
-        p2pSub.textContent = p2pDirectEnabled
-            ? "Activado · los espectadores descargan el torrent directo sin usar tu subida (solo Stremio)"
-            : "Desactivado · transmisión por Túnel Cloudflare (compatible con todos los dispositivos)";
-        const stremioDescEl = optStremio.querySelector(".cc-mode-card-desc");
-        if (stremioDescEl) {
-            stremioDescEl.textContent = p2pDirectEnabled
-                ? "Busca películas y series en Stremio Web. Los espectadores se conectarán por P2P directo (torrent)."
-                : "Busca películas y series en Stremio Web. Se transmitirá por túnel Cloudflare.";
-        }
-    };
-    syncP2pToggleUi();
-
-    p2pToggleBtn.onclick = () => {
-        p2pDirectEnabled = !p2pDirectEnabled;
-        setHostStreamMode(p2pDirectEnabled ? "torrent-direct" : "tunnel");
-        syncP2pToggleUi();
-    };
-    p2pRow.append(p2pDot, p2pInfo, p2pToggleBtn);
-
     const hasActiveSession = Boolean(activityState.joined || activityState.loading);
     if (hasActiveSession) {
-        const activeLabel = makeSectionLabel(activityState.isHost ? "Transmisión actual" : "Sala actual");
+        const activeLabel = makeSectionLabel(activityState.isHost ? s.activeHostSection : s.activeViewerSection);
         const activeRow = document.createElement("div");
         activeRow.className = "cc-active-session-row";
 
@@ -794,28 +593,26 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
 
         const sub = document.createElement("div");
         sub.className = "cc-cf-sub";
-        sub.textContent = activityState.isHost
-            ? "Termina la transmisión actual antes de iniciar otra nueva."
-            : "Sal de la sala actual antes de iniciar una transmisión.";
+        sub.textContent = activityState.isHost ? s.activeHostSub : s.activeViewerSub;
         info.append(lbl, sub);
 
         const stopBtn = document.createElement("button");
         stopBtn.type = "button";
         stopBtn.className = "cc-stop-btn";
-        stopBtn.textContent = activityState.isHost ? "Terminar transmisión" : "Salir de la sala";
+        stopBtn.textContent = activityState.isHost ? s.stopHostBtn : s.leaveRoomBtn;
 
         optStremio.disabled = true;
         optLocal.disabled = true;
 
         stopBtn.onclick = async () => {
             stopBtn.disabled = true;
-            stopBtn.textContent = "Cerrando…";
+            stopBtn.textContent = s.closingBtn;
             await stopCurrentCinemaSession();
             activeLabel.remove();
             activeRow.remove();
             optStremio.disabled = false;
             optLocal.disabled = false;
-            try { showToast?.("Transmisión terminada · ya puedes iniciar otra."); } catch {}
+            try { showToast?.(s.toastSessionEnded); } catch {}
         };
 
         activeRow.append(dot, info, stopBtn);
@@ -823,15 +620,11 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     }
 
     grid.append(
-        makeSectionLabel("Fuente del contenido"),
+        makeSectionLabel(s.sourceSection),
         optStremio,
-        optLocal,
-        makeSectionLabel("Método de transmisión"),
-        p2pRow,
-        makeSectionLabel("Cuenta de Cloudflare (opcional)"),
-        createCloudflareAuthRow()
+        optLocal
     );
-    card.append(title, desc, grid);
+    card.append(title, grid);
     backdrop.appendChild(card);
     backdrop.onclick = closeModal;
     document.body.appendChild(backdrop);
@@ -850,6 +643,9 @@ interface PipRect {
 
 interface ActivityTileState {
     loading: boolean;
+    loadingLogo: string;
+    loadingBg: string;
+    loadingPct: number;
     joined: boolean;
     embedUrl: string | null;
     inviteUrl: string | null;
@@ -869,6 +665,9 @@ interface ActivityTileState {
 
 const activityState: ActivityTileState = {
     loading: false,
+    loadingLogo: "",
+    loadingBg: "",
+    loadingPct: 12,
     joined: false,
     embedUrl: null,
     inviteUrl: null,
@@ -901,9 +700,10 @@ let lastTriggerVoiceChannelId: string | null = null;
 let lastHandledBridgeSeq = 0;
 
 function clearSelfReplacedHosts(except?: HTMLElement | null) {
-    document.querySelectorAll('[data-cc-self-replaced="1"]').forEach(el => {
+    document.querySelectorAll('[data-cc-self-replaced="1"], [data-cc-self-hidden="1"]').forEach(el => {
         if (except && el === except) return;
         el.removeAttribute("data-cc-self-replaced");
+        el.removeAttribute("data-cc-self-hidden");
     });
 }
 
@@ -1390,16 +1190,19 @@ function syncFrameHostState() {
         const callEl = findVisibleCallContainer();
         const inCallView = Boolean(callEl);
         const callTarget = resolveReturnOrJoinVoiceTarget();
+        const soloInCall = Boolean(callEl && getTopVisibleCallTiles(callEl).length <= 1);
         tileFrameEl?.contentWindow?.postMessage({
             type: "CINEMACORD_HOST_STATE",
             pip: isInlineFloatingMode(callEl),
             explicitPip: activityState.pip,
             maximized: activityState.maximized,
             compactTile: isCallTileCompact(callEl),
+            soloInCall,
             canPopout: Boolean(getNative()?.openPipPopoutWindow),
             showReturnCall: !inCallView && Boolean(callTarget),
             inVoiceCall: Boolean(callTarget?.alreadyConnected),
             showNetworkHud: Boolean(settings.store.showNetworkHud),
+            uiLang: getPluginLang(),
             turnConfig: getOptionalTurnConfig(),
             subtitlePrefs: getSubtitlePrefs(),
             savedVolume: getSavedPlayerVolume()
@@ -1487,6 +1290,7 @@ async function openExternalPipPopoutAt(screenX?: number, screenY?: number) {
             aspectRatio: ar,
             title: activityState.title || "CinemaCord PiP",
             showNetworkHud: Boolean(settings.store.showNetworkHud),
+            uiLang: getPluginLang(),
             turnConfig: getOptionalTurnConfig(),
             subtitlePrefs: getSubtitlePrefs()
         });
@@ -1650,7 +1454,7 @@ function ensurePipResizeHandles(root: HTMLElement) {
     for (const c of corners) {
         const handle = document.createElement("div");
         handle.className = `cc-pip-handle ${c.cls}`;
-        handle.title = "Redimensionar";
+        handle.title = t().resize;
         handle.addEventListener("mousedown", ev => {
             if (!isInlineFloatingMode() || ev.button !== 0) return;
             ev.preventDefault();
@@ -1668,34 +1472,55 @@ function removeGridSpacer() {
     }
 }
 
-function applyAnchoredRectFromTarget(root: HTMLElement, target: HTMLElement, fallbackCallEl?: HTMLElement | null) {
-    const r = target.getBoundingClientRect();
-    if (r.width < 40 || r.height < 30) return false;
-    let left = r.left;
-    let top = r.top;
-    let width = r.width;
-    let height = r.height;
-    if (fallbackCallEl) {
-        const cr = fallbackCallEl.getBoundingClientRect();
-        const clipLeft = Math.max(left, cr.left);
-        const clipTop = Math.max(top, cr.top);
-        const clipRight = Math.min(left + width, cr.right);
-        const clipBottom = Math.min(top + height, cr.bottom);
-        if (clipRight - clipLeft < 40 || clipBottom - clipTop < 32) {
-            return false;
-        }
-        left = clipLeft;
-        top = clipTop;
-        width = clipRight - clipLeft;
-        height = clipBottom - clipTop;
+function clearTileInlineRect(el: HTMLElement) {
+    el.style.left = "";
+    el.style.top = "";
+    el.style.right = "";
+    el.style.bottom = "";
+    el.style.width = "";
+    el.style.height = "";
+    el.style.borderRadius = "";
+}
+
+function mountTileInto(parent: HTMLElement, child: HTMLElement): boolean {
+    if (child.parentElement === parent) return false;
+    const wasConnected = child.isConnected;
+    const p = parent as HTMLElement & { moveBefore?: (node: Node, ref: Node | null) => void };
+    if (wasConnected && typeof p.moveBefore === "function") {
+        try {
+            p.moveBefore(child, null);
+            return false; // atomic move: iframe was NOT reloaded
+        } catch {}
     }
-    const br = window.getComputedStyle(target).borderRadius || "10px";
-    root.style.left = `${Math.round(left)}px`;
-    root.style.top = `${Math.round(top)}px`;
-    root.style.width = `${Math.round(width)}px`;
-    root.style.height = `${Math.round(height)}px`;
-    root.style.borderRadius = br;
+    parent.appendChild(child);
     return true;
+}
+
+function resolveSelfTileSurface(tile: HTMLElement): HTMLElement {
+    const tileRect = tile.getBoundingClientRect();
+    const tileArea = Math.max(1, tileRect.width * tileRect.height);
+    const cls = String(tile.className || "");
+    const isCardClass = /(?:^|\s)tile_/.test(cls) && !/(?:^|\s)tile(?:Child|Sizer|Container)_/.test(cls);
+
+    if (!isCardClass) {
+        // Outer participant wrapper may have padding/margins around the actual rounded tile card: find the exact visual card!
+        const innerCards = Array.from(tile.querySelectorAll('[class*="tile_"]')) as HTMLElement[];
+        let bestCard: HTMLElement | null = null;
+        let bestArea = 0;
+        for (const el of innerCards) {
+            if (el.id === "cc-activity-tile" || el.closest("#cc-activity-tile")) continue;
+            const c = String(el.className || "");
+            if (/(?:^|\s)tile(?:Child|Sizer|Container)_/.test(c)) continue;
+            const r = el.getBoundingClientRect();
+            const area = r.width * r.height;
+            if (r.width >= 48 && r.height >= 40 && area >= tileArea * 0.5 && area > bestArea) {
+                bestCard = el;
+                bestArea = area;
+            }
+        }
+        if (bestCard) return bestCard;
+    }
+    return tile;
 }
 
 function removeActivityTileDom() {
@@ -1714,6 +1539,23 @@ function removeActivityTileDom() {
         tileRootEl.remove();
         tileRootEl = null;
     }
+}
+
+function isSelfTileAlreadySpotlight(callEl: HTMLElement, selfSurface: HTMLElement): boolean {
+    const tiles = getTopVisibleCallTiles(callEl);
+    if (tiles.length <= 1) return true;
+    const cr = callEl.getBoundingClientRect();
+    const sr = selfSurface.getBoundingClientRect();
+    const myArea = sr.width * sr.height;
+    let maxOtherArea = 0;
+    for (const t of tiles) {
+        if (t === selfSurface || t.contains(selfSurface) || selfSurface.contains(t)) continue;
+        const r = t.getBoundingClientRect();
+        maxOtherArea = Math.max(maxOtherArea, r.width * r.height);
+    }
+    const dominatesOthers = maxOtherArea > 0 && myArea >= maxOtherArea * 1.6;
+    const fillsStage = cr.width > 0 && cr.height > 0 && sr.width >= cr.width * 0.58 && sr.height >= cr.height * 0.45;
+    return dominatesOthers || fillsStage;
 }
 
 function tryTriggerNativeTileFocus(tile: HTMLElement): boolean {
@@ -1747,11 +1589,11 @@ function tryTriggerNativeTileFocus(tile: HTMLElement): boolean {
 function computeFrontFocusRect(callEl: HTMLElement, hasOtherPeers: boolean): PipRect {
     const rect = callEl.getBoundingClientRect();
     const ar = getPipAspectRatio();
-    const padX = Math.min(16, Math.max(8, Math.round(rect.width * 0.03)));
-    const topReserve = 52;
+    const padX = Math.min(16, Math.max(8, Math.round(rect.width * 0.025)));
+    const topReserve = hasOtherPeers ? 52 : 16;
     const isPortrait = rect.height > rect.width * 1.15;
-    // Leave clean room at bottom for Discord's call controls + other participant tiles (never invade whole call in black!)
-    const bottomReserve = hasOtherPeers ? (isPortrait ? 156 : 196) : 96;
+    // Leave clean room at bottom for Discord's call controls + other participant tiles
+    const bottomReserve = hasOtherPeers ? (isPortrait ? 156 : 196) : 86;
     const availW = Math.max(180, Math.min(rect.width - 16, rect.width - padX * 2));
     const availH = Math.max(140, rect.height - topReserve - bottomReserve);
 
@@ -1829,6 +1671,138 @@ function ensureTileMountAndRender() {
         tileRootEl = root;
     }
 
+    // 1. Mount tileRootEl into its exact DOM slot FIRST (before creating/setting iframe.src) so
+    //    true DOM substitution never triggers an initial iframe reload, and moveBefore preserves
+    //    live playback seamlessly across transitions!
+    if (tileRootEl.style.display === "none") {
+        tileRootEl.style.display = "";
+    }
+
+    if (activityState.joined && activityState.pip) {
+        anchoredTargetEl = null;
+        removeGridSpacer();
+        clearGridHostClasses();
+        clearSelfReplacedHosts();
+        ensurePipResizeHandles(tileRootEl);
+        tileRootEl.className = "cc-activity-tile pip-mode";
+        tileRootEl.style.borderRadius = "";
+        mountTileInto(document.body, tileRootEl);
+        const pipRect = ensureDefaultPipRect();
+        applyPipRectToTile(tileRootEl, pipRect);
+    } else if (callEl && activityState.maximized) {
+        const totalCallTiles = getTopVisibleCallTiles(callEl).length;
+        const selfTile = (activityState.joined || activityState.loading) ? findSelfParticipantTile(callEl) : null;
+        const selfSurface = (selfTile && !tileHasActiveCamera(selfTile)) ? resolveSelfTileSurface(selfTile) : null;
+        // True DOM substitution: whenever our own Discord tile surface exists (camera OFF),
+        // ALWAYS stay locked inside it and rely on Discord's native Spotlight focus — never hide it or detach!
+        if (selfSurface) {
+            activityState.maximized = false;
+            removeGridSpacer();
+            clearGridHostClasses();
+            clearSelfReplacedHosts(selfSurface);
+            selfSurface.removeAttribute("data-cc-self-hidden");
+            selfSurface.setAttribute("data-cc-self-replaced", "1");
+            anchoredTargetEl = selfSurface;
+            clearTileInlineRect(tileRootEl);
+            tileRootEl.className = "cc-activity-tile cc-self-slot";
+            mountTileInto(selfSurface, tileRootEl);
+        } else {
+            // Camera ON fallback theater focus (no self-tile substitution)
+            removeGridSpacer();
+            clearGridHostClasses();
+            clearSelfReplacedHosts();
+            anchoredTargetEl = null;
+            const frontRect = computeFrontFocusRect(callEl, totalCallTiles >= 2);
+            tileRootEl.className = "cc-activity-tile maximized";
+            tileRootEl.style.borderRadius = "";
+            mountTileInto(document.body, tileRootEl);
+            applyPipRectToTile(tileRootEl, frontRect);
+        }
+    } else if (callEl) {
+        // True DOM Substitution Algorithm:
+        // Replace our own Discord character tile directly in-place as a child with `inset: 0; width: 100%; height: 100%`
+        // so the browser layout engine locks it pixel-for-pixel to the tile with 0ms lag and 0px drift!
+        const selfTile = (activityState.joined || activityState.loading) ? findSelfParticipantTile(callEl) : null;
+        const selfCameraOn = selfTile ? tileHasActiveCamera(selfTile) : false;
+
+        if (selfTile && !selfCameraOn) {
+            const surface = resolveSelfTileSurface(selfTile);
+            const sr = surface.getBoundingClientRect();
+            if (sr.width >= 40 && sr.height >= 30) {
+                removeGridSpacer();
+                clearGridHostClasses();
+                clearSelfReplacedHosts(surface);
+                surface.setAttribute("data-cc-self-replaced", "1");
+                anchoredTargetEl = surface;
+                clearTileInlineRect(tileRootEl);
+                tileRootEl.className = "cc-activity-tile cc-self-slot";
+                mountTileInto(surface, tileRootEl);
+            } else {
+                // Tile temporarily collapsed/offscreen -> mount into grid slot cleanly
+                clearSelfReplacedHosts();
+                anchoredTargetEl = null;
+                mountTileInto(document.body, tileRootEl);
+                tileRootEl.className = "cc-activity-tile floating-fallback";
+                clearTileInlineRect(tileRootEl);
+            }
+        } else {
+            // Camera is ON (or invite card / no self tile): mount directly inside Discord's participants grid!
+            clearSelfReplacedHosts();
+            removeGridSpacer();
+            const grid = findCallParticipantsGrid(callEl);
+            if (grid && grid !== callEl) {
+                clearGridHostClasses(grid);
+                const cr = callEl.getBoundingClientRect();
+                const isStacked = cr.width < 720 || cr.height > cr.width * 1.1;
+                grid.classList.add("cc-grid-host");
+                grid.classList.toggle("cc-grid-stacked", isStacked);
+                tileRootEl.style.setProperty("--cc-video-ar", String(getPipAspectRatio()));
+                tileRootEl.style.setProperty("--cc-spacer-max-h", `${Math.max(160, Math.round(cr.height * 0.52))}px`);
+                clearTileInlineRect(tileRootEl);
+                tileRootEl.className = "cc-activity-tile cc-grid-slot";
+                mountTileInto(grid, tileRootEl);
+                const directChildren = Array.from(grid.children) as HTMLElement[];
+                let peerSlots = 0;
+                for (const child of directChildren) {
+                    if (child === tileRootEl) continue;
+                    const r = child.getBoundingClientRect();
+                    const isVisibleSlot = r.width >= 48 && r.height >= 36 && !child.closest('[class*="bottomControls_"]');
+                    if (isVisibleSlot) {
+                        child.setAttribute("data-cc-peer-slot", "1");
+                        peerSlots += 1;
+                    } else {
+                        child.removeAttribute("data-cc-peer-slot");
+                    }
+                }
+                const rowCount = Math.max(1, peerSlots);
+                grid.dataset.ccPeers = String(rowCount);
+                grid.style.setProperty("--cc-rows", String(rowCount));
+                anchoredTargetEl = tileRootEl;
+            } else {
+                anchoredTargetEl = null;
+                clearGridHostClasses();
+                clearTileInlineRect(tileRootEl);
+                tileRootEl.className = "cc-activity-tile floating-fallback";
+                mountTileInto(document.body, tileRootEl);
+            }
+        }
+    } else if (activityState.joined) {
+        anchoredTargetEl = null;
+        removeGridSpacer();
+        clearGridHostClasses();
+        clearSelfReplacedHosts();
+        ensurePipResizeHandles(tileRootEl);
+        tileRootEl.className = "cc-activity-tile pip-mode";
+        tileRootEl.style.borderRadius = "";
+        mountTileInto(document.body, tileRootEl);
+        const floatRect = ensureDefaultPipRect();
+        applyPipRectToTile(tileRootEl, floatRect);
+    } else {
+        removeActivityTileDom();
+        return;
+    }
+
+    // 2. Populate or update tile contents now that tileRootEl is attached in its target slot
     if (activityState.joined && activityState.embedUrl) {
         if (!tileFrameEl || tileFrameEl.parentElement !== tileRootEl) {
             tileRootEl.textContent = "";
@@ -1852,14 +1826,102 @@ function ensureTileMountAndRender() {
             tileFrameEl = null;
             loadedFrameSrc = "";
         }
-        if (!tileRootEl.querySelector(".cc-activity-loading")) {
+        let loadWrap = tileRootEl.querySelector(".cc-activity-loading") as HTMLElement | null;
+        if (!loadWrap) {
             tileRootEl.textContent = "";
-            const loadWrap = document.createElement("div");
+            loadWrap = document.createElement("div");
             loadWrap.className = "cc-activity-loading";
-            const spin = document.createElement("span");
-            spin.className = "cc-tile-spinner";
-            loadWrap.appendChild(spin);
+
+            const bgImg = document.createElement("img");
+            bgImg.className = "cc-tile-load-bg";
+            bgImg.alt = "";
+            bgImg.onload = () => bgImg.classList.add("visible");
+            bgImg.onerror = () => bgImg.classList.remove("visible");
+
+            const cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "cc-tile-load-cancel";
+            cancelBtn.textContent = "✕";
+            cancelBtn.onclick = e => {
+                e.stopPropagation();
+                stopLoadingTelemetryPoll();
+                activityState.loading = false;
+                activityState.loadingLogo = "";
+                activityState.loadingBg = "";
+                activityState.loadingPct = 12;
+                activityState.isHost = false;
+                ensureTileMountAndRender();
+                void getNative()?.cancelLaunch?.().catch(() => {});
+            };
+
+            const brand = document.createElement("div");
+            brand.className = "cc-tile-loader-brand";
+
+            const logoWrap = document.createElement("div");
+            logoWrap.className = "cc-tile-logo-wrap";
+            const logoBase = document.createElement("img");
+            logoBase.className = "cc-tile-logo-base";
+            logoBase.alt = "";
+            const logoFill = document.createElement("img");
+            logoFill.className = "cc-tile-logo-fill";
+            logoFill.alt = "";
+            logoWrap.append(logoBase, logoFill);
+
+            const titleWrap = document.createElement("div");
+            titleWrap.className = "cc-tile-title-wrap";
+            const titleMask = document.createElement("span");
+            titleMask.className = "cc-tile-title-mask";
+            titleWrap.appendChild(titleMask);
+
+            logoBase.onload = () => {
+                logoWrap.classList.add("visible");
+                titleWrap.classList.add("hidden");
+            };
+            logoBase.onerror = () => {
+                logoWrap.classList.remove("visible");
+                titleWrap.classList.remove("hidden");
+            };
+
+            brand.append(logoWrap, titleWrap);
+            loadWrap.append(bgImg, cancelBtn, brand);
             tileRootEl.appendChild(loadWrap);
+        }
+
+        const pct = Math.max(8, Math.min(96, Number(activityState.loadingPct || 14)));
+        loadWrap.style.setProperty("--load-pct", `${pct.toFixed(1)}%`);
+
+        const titleMaskEl = loadWrap.querySelector(".cc-tile-title-mask") as HTMLElement | null;
+        if (titleMaskEl) titleMaskEl.textContent = activityState.title || "CinemaCord";
+
+        const bgEl = loadWrap.querySelector(".cc-tile-load-bg") as HTMLImageElement | null;
+        if (bgEl) {
+            const desiredBg = activityState.loadingBg || "";
+            if (desiredBg && bgEl.dataset.loadedUrl !== desiredBg) {
+                bgEl.dataset.loadedUrl = desiredBg;
+                bgEl.classList.remove("visible");
+                bgEl.src = desiredBg;
+            } else if (!desiredBg && bgEl.dataset.loadedUrl) {
+                bgEl.dataset.loadedUrl = "";
+                bgEl.classList.remove("visible");
+                bgEl.removeAttribute("src");
+            }
+        }
+
+        const logoWrapEl = loadWrap.querySelector(".cc-tile-logo-wrap") as HTMLElement | null;
+        const logoBaseEl = loadWrap.querySelector(".cc-tile-logo-base") as HTMLImageElement | null;
+        const logoFillEl = loadWrap.querySelector(".cc-tile-logo-fill") as HTMLImageElement | null;
+        const titleWrapEl = loadWrap.querySelector(".cc-tile-title-wrap") as HTMLElement | null;
+        const desiredLogo = activityState.loadingLogo || "";
+        if (logoBaseEl && logoFillEl && logoWrapEl && titleWrapEl) {
+            if (desiredLogo && logoBaseEl.dataset.loadedUrl !== desiredLogo) {
+                logoBaseEl.dataset.loadedUrl = desiredLogo;
+                logoBaseEl.src = desiredLogo;
+                logoFillEl.src = desiredLogo;
+            } else if (!desiredLogo) {
+                logoBaseEl.dataset.loadedUrl = "";
+                logoWrapEl.classList.remove("visible");
+                titleWrapEl.classList.remove("hidden");
+            }
         }
     } else if (activityState.inviteUrl) {
         if (tileFrameEl) {
@@ -1897,13 +1959,13 @@ function ensureTileMountAndRender() {
             if (activityState.inviteMode === "torrent-direct") {
                 modeBadge = document.createElement("div");
                 modeBadge.className = "cc-invite-sub";
-                modeBadge.textContent = "P2P directo (sin túnel)";
+                modeBadge.textContent = t().tileP2pBadge;
             }
 
             const joinBtn = document.createElement("button");
             joinBtn.type = "button";
             joinBtn.className = "cc-invite-join-btn";
-            joinBtn.textContent = activityState.inviteMode === "torrent-direct" ? "Ver aviso y unir" : "Unirse";
+            joinBtn.textContent = activityState.inviteMode === "torrent-direct" ? t().tileJoinP2pBtn : t().tileJoinBtn;
             joinBtn.onclick = e => {
                 e.stopPropagation();
                 if (activityState.inviteUrl) {
@@ -1920,133 +1982,7 @@ function ensureTileMountAndRender() {
         }
     }
 
-    // Keep tileRootEl permanently mounted on document.body so switching between self-tile, Focus/Maximize,
-    // separate camera grid, and floating mode NEVER reparents or reloads the <iframe>!
-    if (tileRootEl.parentElement !== document.body) {
-        document.body.appendChild(tileRootEl);
-    }
-    if (tileRootEl.style.display === "none") {
-        tileRootEl.style.display = "";
-    }
-
-    if (activityState.joined && activityState.pip) {
-        anchoredTargetEl = null;
-        removeGridSpacer();
-        clearGridHostClasses();
-        clearSelfReplacedHosts();
-        ensurePipResizeHandles(tileRootEl);
-        tileRootEl.className = "cc-activity-tile pip-mode";
-        tileRootEl.style.borderRadius = "";
-        const pipRect = ensureDefaultPipRect();
-        applyPipRectToTile(tileRootEl, pipRect);
-        syncFrameHostState();
-        return;
-    }
-
-    if (callEl && activityState.maximized) {
-        // Bring player cleanly to the front at its exact video aspect ratio without mutating Discord's call DOM
-        // (avoids collapsing spacer tiles or squeezing Discord's native stream/participant rows).
-        anchoredTargetEl = null;
-        removeGridSpacer();
-        clearGridHostClasses();
-        clearSelfReplacedHosts();
-        const otherPeers = getTopVisibleCallTiles(callEl).length >= 2;
-        const frontRect = computeFrontFocusRect(callEl, otherPeers);
-        tileRootEl.className = "cc-activity-tile maximized";
-        tileRootEl.style.borderRadius = "";
-        applyPipRectToTile(tileRootEl, frontRect);
-        syncFrameHostState();
-        return;
-    }
-
-    if (callEl) {
-        // Prefer substituting our own participant tile ONLY when actively joined or loading a stream (never for an invite card!)
-        // and when our camera is OFF. Track selfTile's bounding rect via fixed overlay so the <iframe> NEVER reloads!
-        const selfTile = (activityState.joined || activityState.loading) ? findSelfParticipantTile(callEl) : null;
-        const selfCameraOn = selfTile ? tileHasActiveCamera(selfTile) : false;
-
-        if (selfTile && !selfCameraOn) {
-            removeGridSpacer();
-            clearGridHostClasses();
-            clearSelfReplacedHosts(selfTile);
-            selfTile.setAttribute("data-cc-self-replaced", "1");
-            anchoredTargetEl = selfTile;
-            tileRootEl.className = "cc-activity-tile cc-anchored";
-            if (applyAnchoredRectFromTarget(tileRootEl, selfTile, callEl)) {
-                syncFrameHostState();
-                return;
-            }
-            // selfTile is currently clipped out of view -> fall through cleanly to separate grid slot
-            selfTile.removeAttribute("data-cc-self-replaced");
-            anchoredTargetEl = null;
-        }
-
-        // Camera is ON (or self tile unavailable / invite card): reserve a separate tile slot with a spacer (ZERO iframe reload!)
-        clearSelfReplacedHosts();
-        const grid = findCallParticipantsGrid(callEl);
-        if (grid && grid !== callEl) {
-            clearGridHostClasses(grid);
-            const cr = callEl.getBoundingClientRect();
-            const isStacked = cr.width < 720 || cr.height > cr.width * 1.1;
-            grid.classList.add("cc-grid-host");
-            grid.classList.toggle("cc-grid-stacked", isStacked);
-            if (!gridSpacerEl) {
-                gridSpacerEl = document.createElement("div");
-                gridSpacerEl.id = "cc-grid-spacer";
-                gridSpacerEl.className = "cc-grid-spacer";
-            }
-            gridSpacerEl.style.setProperty("--cc-video-ar", String(getPipAspectRatio()));
-            gridSpacerEl.style.setProperty("--cc-spacer-max-h", `${Math.max(160, Math.round(cr.height * 0.52))}px`);
-            if (gridSpacerEl.parentElement !== grid) {
-                grid.appendChild(gridSpacerEl);
-            }
-            const directChildren = Array.from(grid.children) as HTMLElement[];
-            let peerSlots = 0;
-            for (const child of directChildren) {
-                if (child === gridSpacerEl || child === tileRootEl) continue;
-                const r = child.getBoundingClientRect();
-                const isVisibleSlot = r.width >= 48 && r.height >= 36 && !child.closest('[class*="bottomControls_"]');
-                if (isVisibleSlot) {
-                    child.setAttribute("data-cc-peer-slot", "1");
-                    peerSlots += 1;
-                } else {
-                    child.removeAttribute("data-cc-peer-slot");
-                }
-            }
-            const rowCount = Math.max(1, peerSlots);
-            grid.dataset.ccPeers = String(rowCount);
-            grid.style.setProperty("--cc-rows", String(rowCount));
-            anchoredTargetEl = gridSpacerEl;
-            tileRootEl.className = "cc-activity-tile cc-anchored";
-            if (!applyAnchoredRectFromTarget(tileRootEl, gridSpacerEl, callEl)) {
-                const frontRect = computeFrontFocusRect(callEl, peerSlots > 0);
-                applyPipRectToTile(tileRootEl, frontRect);
-            }
-        } else {
-            anchoredTargetEl = null;
-            removeGridSpacer();
-            tileRootEl.className = "cc-activity-tile floating-fallback";
-            tileRootEl.style.left = "";
-            tileRootEl.style.top = "";
-            tileRootEl.style.width = "";
-            tileRootEl.style.height = "";
-            tileRootEl.style.borderRadius = "";
-        }
-        syncFrameHostState();
-    } else if (activityState.joined) {
-        anchoredTargetEl = null;
-        removeGridSpacer();
-        clearGridHostClasses();
-        clearSelfReplacedHosts();
-        ensurePipResizeHandles(tileRootEl);
-        tileRootEl.className = "cc-activity-tile pip-mode";
-        tileRootEl.style.borderRadius = "";
-        const floatRect = ensureDefaultPipRect();
-        applyPipRectToTile(tileRootEl, floatRect);
-        syncFrameHostState();
-    } else {
-        removeActivityTileDom();
-    }
+    syncFrameHostState();
 }
 
 function detectInviteMode(roomUrl: string): StreamShareMode {
@@ -2055,11 +1991,12 @@ function detectInviteMode(roomUrl: string): StreamShareMode {
 
 async function peekRemoteRoomState(roomUrl: string, token: string | null): Promise<(CinemaRoomSnapshot & { closed?: boolean; unreachable?: boolean; reason?: string; }) | null> {
     if (!token) return null;
+    const s = t();
     let u: URL;
     try {
         u = new URL(roomUrl);
     } catch {
-        return { closed: true, unreachable: true, reason: "El enlace de sala no es válido." } as any;
+        return { closed: true, unreachable: true, reason: s.peekInvalidLink } as any;
     }
     const stateUrl = `${u.origin}/api/room/${encodeURIComponent(token)}/state`;
     let lastStatus = 0;
@@ -2078,7 +2015,7 @@ async function peekRemoteRoomState(roomUrl: string, token: string | null): Promi
                 }
                 return {
                     closed: true,
-                    reason: body?.reason || "Esa sesión ya terminó. Pide al host que comparta un enlace nuevo."
+                    reason: body?.reason || s.peekSessionEnded
                 } as any;
             }
             if (resp.status === 502 || resp.status === 503 || resp.status === 504 || resp.status === 530) {
@@ -2089,7 +2026,7 @@ async function peekRemoteRoomState(roomUrl: string, token: string | null): Promi
                 return {
                     closed: true,
                     unreachable: true,
-                    reason: "Ese enlace ya caducó o el túnel del host se cerró."
+                    reason: s.peekLinkExpired
                 } as any;
             }
             if (!resp.ok) {
@@ -2097,7 +2034,7 @@ async function peekRemoteRoomState(roomUrl: string, token: string | null): Promi
                 return {
                     closed: true,
                     unreachable: true,
-                    reason: `No se pudo conectar a esa sala (HTTP ${resp.status}).`
+                    reason: s.peekHttpErr(resp.status)
                 } as any;
             }
             const parsed = await resp.json().catch(() => null);
@@ -2105,7 +2042,7 @@ async function peekRemoteRoomState(roomUrl: string, token: string | null): Promi
                 return {
                     closed: true,
                     unreachable: true,
-                    reason: "Ese enlace ya no corresponde a una sala activa de CinemaCord."
+                    reason: s.peekNotActive
                 } as any;
             }
             return parsed;
@@ -2119,9 +2056,7 @@ async function peekRemoteRoomState(roomUrl: string, token: string | null): Promi
     return {
         closed: true,
         unreachable: true,
-        reason: lastStatus
-            ? `Ese enlace ya caducó (HTTP ${lastStatus}).`
-            : "No se pudo conectar a esa sala (el enlace probablemente ya caducó)."
+        reason: lastStatus ? s.peekExpiredHttp(lastStatus) : s.peekUnreachable
     } as any;
 }
 
@@ -2139,6 +2074,7 @@ function openTorrentDirectPreJoinModal(
     hostName: string,
     onConfirm: () => Promise<void>
 ) {
+    const s = t();
     document.getElementById("cc-url-modal-backdrop")?.remove();
     const backdrop = document.createElement("div");
     backdrop.id = "cc-url-modal-backdrop";
@@ -2150,82 +2086,14 @@ function openTorrentDirectPreJoinModal(
 
     const title = document.createElement("div");
     title.className = "cc-url-modal-title";
-    title.textContent = "🧲 Aviso: Stream en Torrent Directo";
+    title.textContent = s.p2pWarnTitle;
 
     const desc = document.createElement("p");
     desc.className = "cc-url-modal-desc";
-    desc.textContent = `Has elegido P2P directo para «${displayTitle}» (host: ${hostName}). Tu equipo se conectará al torrent con Stremio Service sin pasar el vídeo por Cloudflare. Requiere CinemaCord y Stremio Service activos.`;
+    desc.textContent = s.p2pWarnDesc(displayTitle, hostName);
 
     const errEl = document.createElement("div");
     errEl.className = "cc-url-error";
-
-    const installBox = document.createElement("div");
-    installBox.className = "cc-stremio-install-box";
-    installBox.style.display = "none";
-
-    const installTitle = document.createElement("div");
-    installTitle.className = "cc-stremio-install-title";
-
-    const installCmd = document.createElement("pre");
-    installCmd.className = "cc-stremio-install-cmd";
-
-    const installRow = document.createElement("div");
-    installRow.className = "cc-stremio-install-row";
-
-    const copyCmdBtn = document.createElement("button");
-    copyCmdBtn.type = "button";
-    copyCmdBtn.className = "cc-cf-btn";
-    copyCmdBtn.textContent = "Copiar comando";
-
-    const recheckBtn = document.createElement("button");
-    recheckBtn.type = "button";
-    recheckBtn.className = "cc-url-btn cancel";
-    recheckBtn.textContent = "Comprobar de nuevo";
-
-    installRow.append(copyCmdBtn, recheckBtn);
-    installBox.append(installTitle, installCmd, installRow);
-
-    let currentCmd = "";
-    const refreshStremioInstallHint = async (forceShow = false) => {
-        try {
-            const info = await getNative()?.getStremioServiceInstallInfo?.();
-            if (!info) return;
-            currentCmd = info.command;
-            if (!info.installed && !info.running) {
-                installTitle.textContent = `Stremio Service no detectado (${info.platform}) · Pega en ${info.shellLabel} para instalar la última versión desde GitHub:`;
-                installCmd.textContent = info.command;
-                installBox.style.display = "flex";
-            } else if (forceShow && !info.running) {
-                installTitle.textContent = `Stremio Service no responde (${info.platform}) · Puedes reinstalar la última versión en ${info.shellLabel}:`;
-                installCmd.textContent = info.command;
-                installBox.style.display = "flex";
-            } else {
-                installBox.style.display = "none";
-                if (info.running || info.installed) {
-                    errEl.textContent = "";
-                }
-            }
-        } catch {}
-    };
-
-    copyCmdBtn.onclick = () => {
-        if (!currentCmd) return;
-        try {
-            copyWithToast(currentCmd, "Comando de Stremio Service copiado al portapapeles");
-        } catch {
-            void navigator.clipboard?.writeText?.(currentCmd).catch(() => {});
-        }
-        copyCmdBtn.textContent = "Copiado ✓";
-        window.setTimeout(() => { copyCmdBtn.textContent = "Copiar comando"; }, 1800);
-    };
-    recheckBtn.onclick = async () => {
-        recheckBtn.disabled = true;
-        recheckBtn.textContent = "Comprobando…";
-        await refreshStremioInstallHint(false);
-        recheckBtn.disabled = false;
-        recheckBtn.textContent = "Comprobar de nuevo";
-    };
-    void refreshStremioInstallHint(false);
 
     const actions = document.createElement("div");
     actions.className = "cc-url-actions";
@@ -2233,12 +2101,12 @@ function openTorrentDirectPreJoinModal(
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "cc-url-btn cancel";
-    cancelBtn.textContent = "Cancelar";
+    cancelBtn.textContent = s.cancel;
 
     const confirmBtn = document.createElement("button");
     confirmBtn.type = "button";
     confirmBtn.className = "cc-url-btn confirm";
-    confirmBtn.textContent = "Conectarme al torrent";
+    confirmBtn.textContent = s.p2pConfirmBtn;
 
     const closeModal = () => {
         window.removeEventListener("keydown", onKey, true);
@@ -2256,7 +2124,7 @@ function openTorrentDirectPreJoinModal(
     confirmBtn.onclick = async () => {
         confirmBtn.disabled = true;
         cancelBtn.disabled = true;
-        confirmBtn.textContent = "Conectando torrent…";
+        confirmBtn.textContent = s.p2pConnectingBtn;
         errEl.textContent = "";
         try {
             await onConfirm();
@@ -2264,17 +2132,13 @@ function openTorrentDirectPreJoinModal(
         } catch (err) {
             confirmBtn.disabled = false;
             cancelBtn.disabled = false;
-            confirmBtn.textContent = "Conectarme al torrent";
-            const msg = cleanIpcErrorMessage(err, "No se pudo conectar al torrent.");
-            errEl.textContent = msg;
-            if (/stremio service|11470|no se encontr/i.test(msg)) {
-                void refreshStremioInstallHint(true);
-            }
+            confirmBtn.textContent = s.p2pConfirmBtn;
+            errEl.textContent = cleanIpcErrorMessage(err, s.p2pFallbackErr);
         }
     };
 
     actions.append(cancelBtn, confirmBtn);
-    card.append(title, desc, installBox, errEl, actions);
+    card.append(title, desc, errEl, actions);
     backdrop.appendChild(card);
     document.body.appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
@@ -2286,6 +2150,7 @@ function openConnectionChoiceModal(
     onTunnel: () => void,
     onP2p: () => void
 ) {
+    const s = t();
     document.getElementById("cc-url-modal-backdrop")?.remove();
     const backdrop = document.createElement("div");
     backdrop.id = "cc-url-modal-backdrop";
@@ -2297,15 +2162,15 @@ function openConnectionChoiceModal(
 
     const title = document.createElement("div");
     title.className = "cc-url-modal-title";
-    title.textContent = "¿Cómo quieres conectarte?";
+    title.textContent = s.connModalTitle;
 
     const desc = document.createElement("p");
     desc.className = "cc-url-modal-desc";
-    desc.textContent = `«${displayTitle}» — host: ${hostName}`;
+    desc.textContent = s.connModalHostLine(displayTitle, hostName);
 
     const hint = document.createElement("p");
     hint.className = "cc-url-modal-hint";
-    hint.textContent = "Recomendado: Túnel Cloudflare (funciona en todo dispositivo, IP oculta). P2P solo si quieres descargar el torrent directamente con Stremio Service.";
+    hint.textContent = s.connModalHint;
 
     const grid = document.createElement("div");
     grid.className = "cc-mode-grid";
@@ -2367,10 +2232,10 @@ function openConnectionChoiceModal(
     const optTunnel = makeCard({
         iconSvg: MODE_ICONS.tunnel,
         accent: "tunnel",
-        titleText: "Túnel Cloudflare",
-        badgeText: "Recomendado",
+        titleText: s.connTunnelTitle,
+        badgeText: s.connTunnelBadge,
         badgeClass: "cc-badge-primary",
-        descText: "El vídeo pasa por Cloudflare desde el host. Funciona en PC, Mac, web y móvil; tu IP no se expone.",
+        descText: s.connTunnelDesc,
         primary: true,
         onClick: () => {
             closeModal();
@@ -2381,10 +2246,10 @@ function openConnectionChoiceModal(
     const optP2p = makeCard({
         iconSvg: MODE_ICONS.torrent,
         accent: "torrent",
-        titleText: "P2P directo",
-        badgeText: "Avanzado",
+        titleText: s.connP2pTitle,
+        badgeText: s.connP2pBadge,
         badgeClass: "cc-badge-secondary",
-        descText: "Tu equipo descarga el torrent con Stremio Service. Ahorra ancho de banda al host.",
+        descText: s.connP2pDesc,
         primary: false,
         onClick: () => {
             closeModal();
@@ -2475,7 +2340,7 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
 
     const remoteSnap = await peekRemoteRoomState(roomUrl, token);
     if (!remoteSnap || remoteSnap.closed || !remoteSnap.token) {
-        const reason = remoteSnap?.reason || "Esa sesión ya no está disponible. Pide al host que comparta un enlace nuevo.";
+        const reason = remoteSnap?.reason || t().peekUnavailableFallback;
         try { showToast?.(`CinemaCord: ${reason}`); } catch {}
         if (token) dismissedTokens.add(token);
         if (!activityState.joined && (!token || activityState.token === token)) {
@@ -2488,14 +2353,15 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
 
     const startP2pJoin = (displayTitle: string, hostName: string) => {
         openTorrentDirectPreJoinModal(displayTitle, hostName, async () => {
+            const s = t();
             if (!native?.joinTorrentDirectRoom) {
-                throw new Error("Conector Torrent Directo no disponible en esta build.");
+                throw new Error(s.p2pConnectorUnavailable);
             }
             const res = await native.joinTorrentDirectRoom(getHostDisplayName(), roomUrl);
             if (!res?.snapshot?.localUrl) {
-                throw new Error("No se pudo iniciar la reproducción local del torrent.");
+                throw new Error(s.p2pStartErr);
             }
-            try { showToast?.("CinemaCord: conectado por P2P directo (torrent)"); } catch {}
+            try { showToast?.(s.toastP2pConnected); } catch {}
             activityState.joined = true;
             activityState.embedUrl = `${res.snapshot.localUrl}?embed=1`;
             activityState.inviteUrl = null;
@@ -2543,7 +2409,7 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
         displayTitle,
         hostName,
         () => {
-            try { showToast?.("CinemaCord: conectando por túnel Cloudflare…"); } catch {}
+            try { showToast?.(t().toastTunnelConnecting); } catch {}
             joinTunnelViewer(embedUrl, roomUrl, token, displayTitle, remoteSnap);
         },
         () => startP2pJoin(displayTitle, hostName)
@@ -2678,8 +2544,9 @@ async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, tok
     if (!settings.store.autoShareLinkInChat || !shareUrl || !/^https:\/\//i.test(shareUrl)) return;
     if (lastSharedToken === token) return;
 
+    const s = t();
     const finalShareUrl = shareUrl;
-    const msgContent = `🎬 **${finalTitle}**\n[¡Únete a ver!](${finalShareUrl})`;
+    const msgContent = `🎬 **${finalTitle}**\n[${s.chatJoinLinkText}](${finalShareUrl})`;
 
     const candidates = resolveTargetShareChannels();
     for (const channelId of candidates) {
@@ -2687,7 +2554,7 @@ async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, tok
             await uploadPosterToChannel(channelId, posterUrl);
             await sendMessage(channelId, { content: msgContent });
             lastSharedToken = token;
-            try { showToast?.(`Invitación enviada al chat (${finalTitle})`); } catch {}
+            try { showToast?.(s.toastInviteSent(finalTitle)); } catch {}
             return;
         } catch (err) {
             console.warn("[CinemaCord] No se pudo enviar el enlace al canal", channelId, err);
@@ -2695,12 +2562,52 @@ async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, tok
     }
 
     lastSharedToken = token;
-    try { copyWithToast(finalShareUrl, "Enlace de cine copiado al portapapeles (pégalo en el chat)"); } catch {}
+    try { copyWithToast(finalShareUrl, s.toastLinkCopied); } catch {}
 }
 
 const pendingTunnelUrlByToken = new Map<string, string>();
 
+let loadingTelemetryTimer: number | null = null;
+
+function stopLoadingTelemetryPoll() {
+    if (loadingTelemetryTimer !== null) {
+        window.clearInterval(loadingTelemetryTimer);
+        loadingTelemetryTimer = null;
+    }
+}
+
+function startLoadingTelemetryPoll() {
+    if (loadingTelemetryTimer !== null) return;
+    loadingTelemetryTimer = window.setInterval(async () => {
+        if (!activityState.loading) {
+            stopLoadingTelemetryPoll();
+            return;
+        }
+        try {
+            const tel = await getNative()?.getLaunchTelemetry?.();
+            if (!activityState.loading) {
+                stopLoadingTelemetryPoll();
+                return;
+            }
+            if (tel && tel.active) {
+                const rawPct = Number(tel.pct || 0);
+                // Map daemon telemetry smoothly into 14%..92% and never move backwards
+                const mapped = Math.min(92, Math.max(14, rawPct * 0.88 + 10));
+                activityState.loadingPct = Math.max(activityState.loadingPct || 14, mapped);
+                if (tel.title && !/^(Conectando|Stream directo|CinemaCord)/i.test(tel.title)) {
+                    activityState.title = tel.title;
+                }
+            } else {
+                // Gentle crawl so the title fill always feels responsive while connecting
+                activityState.loadingPct = Math.min(82, (activityState.loadingPct || 14) + 1.5);
+            }
+            ensureTileMountAndRender();
+        } catch {}
+    }, 350);
+}
+
 async function applyStartedRoom(res: { snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }) {
+    stopLoadingTelemetryPoll();
     const token = res.snapshot.token;
     const pendingPublic = pendingTunnelUrlByToken.get(token) || "";
     if (pendingPublic) pendingTunnelUrlByToken.delete(token);
@@ -2715,6 +2622,9 @@ async function applyStartedRoom(res: { snapshot: CinemaRoomSnapshot; hostSecret:
     const mode: StreamShareMode = res.snapshot.streamMode === "torrent-direct" ? "torrent-direct" : "tunnel";
 
     activityState.loading = false;
+    activityState.loadingLogo = "";
+    activityState.loadingBg = "";
+    activityState.loadingPct = 12;
     activityState.joined = true;
     activityState.embedUrl = embedUrl;
     activityState.inviteUrl = null;
@@ -2751,7 +2661,36 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
         if (entry.seq <= lastHandledBridgeSeq) return;
         lastHandledBridgeSeq = entry.seq;
     }
-    if (entry.kind === "started" && entry.data?.snapshot) {
+    if (entry.kind === "starting") {
+        const d = entry.data || {};
+        const wasLoading = activityState.loading;
+        activityState.loading = true;
+        activityState.joined = false;
+        activityState.embedUrl = null;
+        activityState.inviteUrl = null;
+        activityState.isHost = true;
+        activityState.isMirror = false;
+        activityState.maximized = false;
+        activityState.pip = false;
+        if (typeof d.title === "string" && d.title.trim()) {
+            activityState.title = d.title.trim();
+        } else if (!wasLoading) {
+            activityState.title = "CinemaCord";
+        }
+        if (typeof d.logoUrl === "string" && d.logoUrl.trim()) {
+            activityState.loadingLogo = d.logoUrl.trim();
+        } else if (!wasLoading) {
+            activityState.loadingLogo = "";
+        }
+        if (typeof d.backgroundUrl === "string" && d.backgroundUrl.trim()) {
+            activityState.loadingBg = d.backgroundUrl.trim();
+        } else if (!wasLoading) {
+            activityState.loadingBg = "";
+        }
+        activityState.loadingPct = wasLoading ? Math.max(activityState.loadingPct || 14, 18) : 14;
+        ensureTileMountAndRender();
+        startLoadingTelemetryPoll();
+    } else if (entry.kind === "started" && entry.data?.snapshot) {
         void applyStartedRoom(entry.data);
     } else if (entry.kind === "tunnel-ready" && entry.data?.publicUrl) {
         const tok = entry.data.token || activityState.token || "active";
@@ -2773,7 +2712,16 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
     } else if (entry.kind === "rpc-join" && entry.data) {
         void handleRpcJoinRequest(entry.data);
     } else if (entry.kind === "error" && entry.error) {
-        showToast?.(`Error en CinemaCord: ${entry.error}`);
+        if (activityState.loading && !activityState.embedUrl) {
+            stopLoadingTelemetryPoll();
+            activityState.loading = false;
+            activityState.loadingLogo = "";
+            activityState.loadingBg = "";
+            activityState.loadingPct = 12;
+            activityState.isHost = false;
+            ensureTileMountAndRender();
+        }
+        showToast?.(`${t().toastErrorPrefix}${entry.error}`);
     } else if (entry.kind === "pip-popout-closed") {
         const reason = String(entry.data?.reason || "dock");
         activityState.popoutPip = false;
@@ -2804,8 +2752,12 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
             ensureTileMountAndRender();
         }
     } else if (entry.kind === "cancel") {
+        stopLoadingTelemetryPoll();
         if (activityState.loading && !activityState.embedUrl) {
             activityState.loading = false;
+            activityState.loadingLogo = "";
+            activityState.loadingBg = "";
+            activityState.loadingPct = 12;
             activityState.joined = false;
             activityState.token = null;
             activityState.isHost = false;
@@ -2832,6 +2784,7 @@ function findHorizontalControlRow(anchorBtn: HTMLButtonElement, callRoot: Elemen
 }
 
 function openUrlLauncherModal() {
+    const s = t();
     document.getElementById("cc-url-modal-backdrop")?.remove();
 
     const backdrop = document.createElement("div");
@@ -2844,16 +2797,16 @@ function openUrlLauncherModal() {
 
     const title = document.createElement("div");
     title.className = "cc-url-modal-title";
-    title.textContent = "Abrir sala o stream por URL";
+    title.textContent = s.urlModalTitle;
 
     const desc = document.createElement("p");
     desc.className = "cc-url-modal-desc";
-    desc.textContent = "Pega un enlace de sala (/cinema/...) para unirte en la llamada, o una URL directa de vídeo / magnet para emitir como host.";
+    desc.textContent = s.urlModalDesc;
 
     const input = document.createElement("input");
     input.type = "text";
     input.className = "cc-url-input";
-    input.placeholder = "https://.../cinema/...  o  C:\\Videos\\peli.mkv  o  magnet:?xt=...";
+    input.placeholder = s.urlModalPlaceholder;
 
     const errEl = document.createElement("div");
     errEl.className = "cc-url-error";
@@ -2864,7 +2817,7 @@ function openUrlLauncherModal() {
     const fileBtn = document.createElement("button");
     fileBtn.type = "button";
     fileBtn.className = "cc-url-btn pick";
-    fileBtn.textContent = "Elegir archivo...";
+    fileBtn.textContent = s.urlPickFileBtn;
     fileBtn.onclick = async () => {
         const picked = await getNative()?.pickLocalMediaFile?.();
         if (!picked?.filePath) return;
@@ -2875,12 +2828,12 @@ function openUrlLauncherModal() {
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "cc-url-btn cancel";
-    cancelBtn.textContent = "Cancelar";
+    cancelBtn.textContent = s.cancel;
 
     const submitBtn = document.createElement("button");
     submitBtn.type = "button";
     submitBtn.className = "cc-url-btn confirm";
-    submitBtn.textContent = "Abrir";
+    submitBtn.textContent = s.urlOpenBtn;
 
     const closeModal = () => {
         window.removeEventListener("keydown", onKey, true);
@@ -2896,7 +2849,7 @@ function openUrlLauncherModal() {
     const submit = async () => {
         const raw = input.value.trim();
         if (!raw) {
-            errEl.textContent = "Introduce una URL o ruta de archivo válida.";
+            errEl.textContent = s.urlErrEmpty;
             return;
         }
         const roomMatch = raw.match(CINEMA_LINK_RE);
@@ -2909,29 +2862,26 @@ function openUrlLauncherModal() {
         if (/^(https?:\/\/\S+|magnet:\?\S+)/i.test(raw) || looksLocal) {
             const native = getNative();
             if (!native?.startCinemaFromUrl) {
-                errEl.textContent = "Función nativa no disponible.";
+                errEl.textContent = s.urlErrNativeUnavailable;
                 return;
             }
             submitBtn.disabled = true;
-            submitBtn.textContent = "Cargando...";
+            submitBtn.textContent = s.urlLoadingBtn;
             errEl.textContent = "";
             try {
                 captureActiveChatTargets("voice");
                 void native.setRuntimeOptions?.({
                     allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+                    streamMode: "tunnel",
                     languagePriority1: String(settings.store.languagePriority1 || "Español"),
                     languagePriority2: String(settings.store.languagePriority2 || "English"),
                     enableP2pSwarm: settings.store.enableP2pSwarm !== false
                 }).catch(() => {});
-                void native.setCloudflareTunnelConfig?.(
-                    settings.store.cloudflareTunnelName || "",
-                    settings.store.cloudflareHostname || ""
-                ).catch(() => {});
                 const res = await native.startCinemaFromUrl(
                     getHostDisplayName(),
-                    { sourceUrl: raw, title: looksLocal ? undefined : "Stream externo" },
+                    { sourceUrl: raw, title: looksLocal ? undefined : s.urlExternalStreamTitle },
                     true,
-                    looksLocal ? "tunnel" : getHostStreamMode()
+                    "tunnel"
                 );
                 closeModal();
                 if (res?.snapshot) {
@@ -2939,12 +2889,12 @@ function openUrlLauncherModal() {
                 }
             } catch (err) {
                 submitBtn.disabled = false;
-                submitBtn.textContent = "Abrir";
-                errEl.textContent = err instanceof Error ? err.message : "No se pudo abrir esa ruta o URL.";
+                submitBtn.textContent = s.urlOpenBtn;
+                errEl.textContent = err instanceof Error ? err.message : s.urlErrOpenFailed;
             }
             return;
         }
-        errEl.textContent = "Usa https://, magnet:?xt=... o una ruta local (C:\\...).";
+        errEl.textContent = s.urlErrInvalidScheme;
     };
 
     cancelBtn.onclick = closeModal;
@@ -2984,8 +2934,8 @@ function injectVoiceCallBarButton() {
         btn.type = "button";
         btn.dataset.cinemacordCallBtn = "1";
         btn.className = "cc-voice-bar-btn";
-        btn.title = "CinemaCord — Abrir Stremio (clic der. introducir URL)";
-        btn.setAttribute("aria-label", "CinemaCord — Abrir Stremio (clic der. introducir URL)");
+        btn.title = t().voiceBtnTooltip;
+        btn.setAttribute("aria-label", t().voiceBtnTooltip);
         btn.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>';
         btn.onclick = e => {
             e.stopPropagation();
@@ -3164,7 +3114,7 @@ function onGlobalDrop(ev: DragEvent) {
     if (!file) return;
     const filePath = resolveNativeFilePath(file);
     if (!filePath) {
-        try { showToast?.("CinemaCord: no se pudo leer la ruta del archivo. Usa 'Elegir archivo...' tras reiniciar Discord."); } catch {}
+        try { showToast?.(t().toastDropPathErr); } catch {}
         return;
     }
     void launchLocalFileInCall(filePath, "voice");
@@ -3247,25 +3197,26 @@ function onGlobalWindowMessage(ev: MessageEvent) {
         syncFrameHostState();
     } else if (cmd === "returnToCall") {
         navigateOrJoinVoiceCall();
+    } else if (cmd === "openStremioNext") {
+        const nextUrl = typeof ev.data.url === "string" && /^https:\/\/(?:web\.stremio\.com|app\.strem\.io)\//i.test(ev.data.url)
+            ? ev.data.url
+            : undefined;
+        void getNative()?.openExternalStremioWindow?.(getHostDisplayName(), true, "tunnel", nextUrl).catch(() => {});
     } else if (cmd === "focusTile") {
         activityState.pip = false;
         const callEl = findVisibleCallContainer();
-        if (callEl && anchoredTargetEl?.hasAttribute("data-cc-self-replaced") && !activityState.maximized) {
-            const selfTile = anchoredTargetEl;
-            const totalTiles = getTopVisibleCallTiles(callEl).length;
-            const beforeRect = tileRootEl?.getBoundingClientRect();
-            const beforeArea = beforeRect ? beforeRect.width * beforeRect.height : 0;
-            if (selfTile && totalTiles >= 2 && tryTriggerNativeTileFocus(selfTile)) {
-                window.setTimeout(() => {
+        if (callEl) {
+            const selfTile = findSelfParticipantTile(callEl);
+            const selfSurface = (selfTile && !tileHasActiveCamera(selfTile)) ? resolveSelfTileSurface(selfTile) : null;
+            if (selfSurface) {
+                // Only ask Discord to focus our native tile if it isn't already the large Spotlight tile
+                if (!isSelfTileAlreadySpotlight(callEl, selfSurface)) {
+                    tryTriggerNativeTileFocus(selfSurface);
+                    window.setTimeout(() => ensureTileMountAndRender(), 60);
+                    window.setTimeout(() => ensureTileMountAndRender(), 220);
+                } else {
                     ensureTileMountAndRender();
-                    const curCall = findVisibleCallContainer();
-                    const afterRect = tileRootEl?.getBoundingClientRect();
-                    const afterArea = afterRect ? afterRect.width * afterRect.height : 0;
-                    if (curCall && !activityState.maximized && (isCallTileCompact(curCall) || afterArea < beforeArea * 1.15)) {
-                        activityState.maximized = true;
-                        ensureTileMountAndRender();
-                    }
-                }, 160);
+                }
                 return;
             }
         }
@@ -3279,25 +3230,24 @@ function onGlobalWindowMessage(ev: MessageEvent) {
             return;
         }
         const callEl = findVisibleCallContainer();
-        if (callEl && anchoredTargetEl?.hasAttribute("data-cc-self-replaced")) {
-            const selfTile = anchoredTargetEl;
-            const totalTiles = getTopVisibleCallTiles(callEl).length;
-            const beforeRect = tileRootEl?.getBoundingClientRect();
-            const beforeArea = beforeRect ? beforeRect.width * beforeRect.height : 0;
-            if (selfTile && totalTiles >= 2 && tryTriggerNativeTileFocus(selfTile)) {
-                // Discord's native participant focus handles bringing our tile to the front with other users neatly below!
-                window.setTimeout(() => {
+        if (callEl) {
+            const selfTile = findSelfParticipantTile(callEl);
+            const selfSurface = (selfTile && !tileHasActiveCamera(selfTile)) ? resolveSelfTileSurface(selfTile) : null;
+            if (selfSurface) {
+                // Never detach into a floating overlay when substituted inside our Discord tile!
+                // If currently small (grid or filmstrip), ask Discord natively to spotlight our tile.
+                // If already spotlighted/large, keep it locked in place so clicking inside the player never hides it!
+                if (!isSelfTileAlreadySpotlight(callEl, selfSurface)) {
+                    tryTriggerNativeTileFocus(selfSurface);
+                    window.setTimeout(() => ensureTileMountAndRender(), 60);
+                    window.setTimeout(() => ensureTileMountAndRender(), 220);
+                } else {
                     ensureTileMountAndRender();
-                    const curCall = findVisibleCallContainer();
-                    if (!curCall || activityState.maximized) return;
-                    const afterRect = tileRootEl?.getBoundingClientRect();
-                    const afterArea = afterRect ? afterRect.width * afterRect.height : 0;
-                    const relDelta = Math.abs(afterArea - beforeArea) / Math.max(1, beforeArea);
-                    if (relDelta < 0.12) {
-                        activityState.maximized = true;
-                        ensureTileMountAndRender();
-                    }
-                }, 160);
+                }
+                return;
+            }
+            if (getTopVisibleCallTiles(callEl).length <= 1) {
+                ensureTileMountAndRender();
                 return;
             }
         }
@@ -3347,7 +3297,7 @@ const CinemaChatBarButton: ChatBarButtonFactory = ({ isMainChat }) => {
             style={{ display: "inline-flex" }}
         >
             <ChatBarButton
-                tooltip="CinemaCord — Elegir modo y abrir Stremio (clic der. introducir URL)"
+                tooltip={t().chatBtnTooltip}
                 onClick={() => openStreamModeModal("chat")}
             >
                 <CinemaIcon />
@@ -3381,9 +3331,11 @@ function onGlobalResize() {
     scheduleResizeSync();
 }
 
+let unsubscribeLangChange: (() => void) | null = null;
+
 export default definePlugin({
     name: "CinemaCord",
-    description: "Stremio integrado en llamadas de voz de Discord con HLS/fMP4 multilingüe compartido y Torrent Directo.",
+    description: SETTINGS_I18N[getInitialPluginLang()].pluginDescription,
     authors: [{ name: "SavinCord", id: 0n }],
     settings,
     chatBarButton: {
@@ -3396,17 +3348,31 @@ export default definePlugin({
         const roomUrl = match[0];
         const meta = extractInviteMeta(message?.content, roomUrl);
         registerInviteFromChat(roomUrl, meta.title, meta.mode);
+        const s = t();
         return (
             <button
                 className="cc-chat-pill"
                 onClick={() => void joinActivityFromUrl(roomUrl, meta.title)}
             >
                 <CinemaIcon width={16} height={16} />
-                <span>{meta.mode === "torrent-direct" ? "Unirse por P2P directo (aviso)" : "Unirse al Modo Cine en llamada"}</span>
+                <span>{meta.mode === "torrent-direct" ? s.chatPillP2p : s.chatPillTunnel}</span>
             </button>
         );
     },
     start() {
+        applySettingsLocale(getPluginLang());
+        unsubscribeLangChange?.();
+        unsubscribeLangChange = onPluginLanguageChange(() => {
+            const s = t();
+            document.querySelectorAll("[data-cinemacord-call-btn]").forEach(el => {
+                (el as HTMLElement).title = s.voiceBtnTooltip;
+                el.setAttribute("aria-label", s.voiceBtnTooltip);
+            });
+            syncFrameHostState();
+            if (activityState.joined && rpcLatestPayload) {
+                void updateCinemaRichPresence({}, true);
+            }
+        });
         injectVoiceCallBarButton();
         scanVisibleChatForInvite();
         window.addEventListener("cinemacord:bridge", onGlobalBridgeEvent);
@@ -3424,6 +3390,7 @@ export default definePlugin({
 
         getNative()?.setRuntimeOptions?.({
             allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+            streamMode: "tunnel",
             languagePriority1: String(settings.store.languagePriority1 || "Español"),
             languagePriority2: String(settings.store.languagePriority2 || "English"),
             enableP2pSwarm: settings.store.enableP2pSwarm !== false
@@ -3431,9 +3398,6 @@ export default definePlugin({
         getNative()?.initCinema?.(settings.store.stremioServerUrl, false).then(st => {
             if (typeof st?.savedVolumePercent === "number" && Number.isFinite(st.savedVolumePercent)) {
                 setSavedPlayerVolume(st.savedVolumePercent / 100, false);
-            }
-            if (st?.savedStreamMode === "tunnel" || st?.savedStreamMode === "torrent-direct") {
-                setHostStreamMode(st.savedStreamMode, false);
             }
             if (st?.activeRoom && !activityState.joined) {
                 const r = st.activeRoom;
@@ -3482,6 +3446,8 @@ export default definePlugin({
         }, 280);
     },
     stop() {
+        unsubscribeLangChange?.();
+        unsubscribeLangChange = null;
         window.removeEventListener("cinemacord:bridge", onGlobalBridgeEvent);
         window.removeEventListener("message", onGlobalWindowMessage);
         window.removeEventListener("click", onGlobalCallClick, true);
@@ -3510,10 +3476,7 @@ export default definePlugin({
             clearInterval(tileSyncTimer);
             tileSyncTimer = null;
         }
-        if (cfAuthPollTimer !== null) {
-            window.clearInterval(cfAuthPollTimer);
-            cfAuthPollTimer = null;
-        }
+        stopLoadingTelemetryPoll();
         if (saveVolumeNativeTimer !== null) {
             window.clearTimeout(saveVolumeNativeTimer);
             saveVolumeNativeTimer = null;

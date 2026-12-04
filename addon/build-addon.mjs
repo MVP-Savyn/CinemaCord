@@ -159,7 +159,28 @@ for (const iconName of ["cinemacord.png", "cinemacord.ico", "cinemacord.svg"]) {
     if (fs.existsSync(iconSrc)) fs.copyFileSync(iconSrc, path.join(outDir, iconName));
 }
 
+// Bundle Rust sidecar binary if already compiled into daemon/target/release/
+const daemonExe = process.platform === "win32" ? "cinemacord-daemon.exe" : "cinemacord-daemon";
+const daemonSrc = path.join(rootDir, "daemon", "target", "release", daemonExe);
+if (fs.existsSync(daemonSrc)) {
+    const binDir = path.join(outDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const dest = path.join(binDir, daemonExe);
+    fs.copyFileSync(daemonSrc, dest);
+    if (process.platform !== "win32") {
+        try { fs.chmodSync(dest, 0o755); } catch {}
+    }
+}
+
 for (const f of fs.readdirSync(outDir)) {
-    const sz = fs.statSync(path.join(outDir, f)).size;
-    console.log(`CINEMACORD ADDON: ${f} (${(sz / 1024).toFixed(1)} KB)`);
+    const full = path.join(outDir, f);
+    const st = fs.statSync(full);
+    if (st.isDirectory()) {
+        for (const sub of fs.readdirSync(full)) {
+            const subSz = fs.statSync(path.join(full, sub)).size;
+            console.log(`CINEMACORD ADDON: ${f}/${sub} (${(subSz / 1024).toFixed(1)} KB)`);
+        }
+    } else {
+        console.log(`CINEMACORD ADDON: ${f} (${(st.size / 1024).toFixed(1)} KB)`);
+    }
 }

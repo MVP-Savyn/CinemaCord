@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Builds CinemaCord-Linux.deb (and .rpm if rpmbuild is available)
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.3.0}"
 ADDON_DIST="${2:-$ROOT_DIR/release-out/addon-dist}"
 OUT_DIR="$ROOT_DIR/release-out/linux"
 WORK_DIR="$(mktemp -d)"
@@ -20,7 +20,10 @@ mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/share/cinemacord/addon-dist" "$DEB_RO
     "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
     "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
     "$DEB_ROOT/usr/share/applications"
-cp -f "$ADDON_DIST/"* "$DEB_ROOT/usr/share/cinemacord/addon-dist/"
+cp -Rf "$ADDON_DIST/"* "$DEB_ROOT/usr/share/cinemacord/addon-dist/"
+if [ -f "$DEB_ROOT/usr/share/cinemacord/addon-dist/bin/cinemacord-daemon" ]; then
+    chmod 755 "$DEB_ROOT/usr/share/cinemacord/addon-dist/bin/cinemacord-daemon"
+fi
 cp -f "$ROOT_DIR/installer/assets/cinemacord.svg" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/cinemacord.svg"
 cp -f "$ROOT_DIR/installer/assets/cinemacord.png" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/cinemacord.png"
 cp -f "$ROOT_DIR/installer/linux/install.sh" "$DEB_ROOT/usr/bin/cinemacord-install"
@@ -42,7 +45,7 @@ Package: cinemacord
 Version: $VERSION
 Section: net
 Priority: optional
-Architecture: all
+Architecture: amd64
 Depends: bash, curl
 Recommends: ffmpeg, python3
 Maintainer: SavinCord <https://github.com/MVP-Savyn/CinemaCord>
@@ -74,7 +77,7 @@ Version:        $VERSION
 Release:        1%{?dist}
 Summary:        CinemaCord - Modo Cine integrado en Discord con Stremio y HLS P2P
 License:        GPL-3.0-only
-BuildArch:      noarch
+BuildArch:      x86_64
 Requires:       bash, curl
 Source0:        cinemacord-%{version}.tar.gz
 

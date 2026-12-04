@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<meta name="theme-color" content="#040308" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%236e4cf0'/%3E%3Cstop offset='100%25' stop-color='%23a78bfa'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='4' y='10' width='56' height='44' rx='12' fill='%230d0a1a' stroke='url(%23g)' stroke-width='4'/%3E%3Cpolygon points='26,21 44,32 26,43' fill='url(%23g)'/%3E%3C/svg%3E" />
+<title>{{TITLE}} · CinemaCord</title>
+<link rel="stylesheet" href="{{CSS_URL}}" />
+<script defer src="{{HLS_URL}}"></script>
+<script defer src="{{JS_URL}}"></script>
+
+</head>
+<body>
+  <div class="stage" id="stage">
+    <input id="subFileInput" type="file" accept=".srt,.vtt,.ass,.ssa" style="display:none" />
+    <video id="videoEl" playsinline preload="auto"></video>
+    <canvas class="freeze-frame" id="freezeFrame" aria-hidden="true"></canvas>
+    <div class="sub-overlay" id="subOverlay"></div>
+
+    <div class="osd" id="osdPill"></div>
+    <div class="net-hud" id="netHud" aria-hidden="true"><span class="net-dot tunnel" id="netHudDot"></span><span id="netHudText">Túnel</span></div>
+    <div class="health-idle-dot" id="healthIdleDot" aria-hidden="true"></div>
+    <div class="join-toast-stack" id="joinToastStack" aria-live="polite"></div>
+    <div class="viewers-float" id="viewersFloat" aria-label="Personas conectadas"></div>
+    <div class="popout-handle nw" data-corner="nw" title="Redimensionar"></div>
+    <div class="popout-handle ne" data-corner="ne" title="Redimensionar"></div>
+    <div class="popout-handle sw" data-corner="sw" title="Redimensionar"></div>
+    <div class="popout-handle se" data-corner="se" title="Redimensionar"></div>
+
+    <div class="os-pip-notice" id="osPipNotice" aria-live="polite">
+      <div class="os-pip-card">
+        <div class="os-pip-title">Picture-in-Picture activo</div>
+        <p class="os-pip-text">Minimiza el navegador o cambia a Discord (sin cerrar esta pesta&#241;a) para ver los controles de la llamada debajo.</p>
+        <p class="os-pip-hint">Si abriste esto dentro de Discord, toca &#8942; &rarr; Abrir en navegador para moverte libremente a la llamada.</p>
+        <button class="os-pip-btn" id="osPipExitBtn" type="button">Volver al reproductor</button>
+      </div>
+    </div>
+
+    <div class="ended-overlay" id="sessionEndedOverlay" role="alertdialog" aria-live="assertive">
+      <div class="ended-card">
+        <div class="ended-title">CinemaCord</div>
+        <p class="ended-text" id="sessionEndedText">El host ha terminado la sesi&#243;n.</p>
+      </div>
+    </div>
+
+    <div class="ended-overlay" id="torrentDirectOverlay" role="dialog" aria-modal="true">
+      <div class="ended-card">
+        <div class="ended-title">&#129522; Stream en modo Torrent Directo</div>
+        <p class="ended-text" id="torrentDirectText">Esta sala comparte solo la informaci&#243;n del torrent (no pasa por t&#250;nel de v&#237;deo). Para verlo sincronizado y con OpenSubtitles necesitas unirte desde Discord en PC con el plugin CinemaCord.</p>
+        <button class="os-pip-btn" id="torrentDirectCopyBtn" type="button" style="display:none">Copiar enlace Magnet</button>
+      </div>
+    </div>
+
+    <div class="sync-bar" id="syncBar">
+      <button class="sync-play" id="syncPlayBtn" type="button" title="Reproducir / Pausar (Espacio)">
+        <svg id="syncIconPlay" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M8 5v14l11-7-11-7Z"/></svg>
+        <svg id="syncIconPause" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z"/></svg>
+      </button>
+      <button class="sync-step" id="syncMinus" type="button" title="Retrasar subtítulos (mantener para acelerar)">−</button>
+      <button class="sync-val" id="syncVal" type="button" title="Restablecer a 0.0s">0.0s</button>
+      <button class="sync-step" id="syncPlus" type="button" title="Adelantar subtítulos (mantener para acelerar)">+</button>
+      <button class="sync-done" id="syncDone" type="button" title="Cerrar modo sincronía (Esc)" aria-label="Cerrar">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="waiting-card" id="waitingCard">
+      <div class="stremio-loader-brand">
+        <div class="stremio-logo-wrap" id="stremioLogoWrap">
+          <img class="stremio-logo-base" id="stremioLogoBase" alt="" />
+          <img class="stremio-logo-fill" id="stremioLogoFill" alt="" />
+        </div>
+        <div class="stremio-title-wrap" id="stremioTitleWrap">
+          <span class="stremio-title-mask" id="stremioTitleMask">{{TITLE}}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="center-transport hidden" id="centerTransport">
+      <button class="center-step-btn" id="rwBtn" type="button" title="Retroceder 10s (J / ←)" aria-label="Retroceder 10 segundos">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7" font-weight="700" font-family="system-ui">10</text></svg>
+      </button>
+      <button class="center-play" id="centerPlay" type="button" aria-label="Reproducir / Pausar">
+        <svg id="centerIconPlay" width="34" height="34" viewBox="0 0 24 24" fill="currentColor" style="margin-left:3px"><path d="M8 5v14l11-7-11-7Z"/></svg>
+        <svg id="centerIconPause" width="34" height="34" viewBox="0 0 24 24" fill="currentColor" style="display:none"><path d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z"/></svg>
+      </button>
+      <button class="center-step-btn" id="fwBtn" type="button" title="Adelantar 10s (L / →)" aria-label="Adelantar 10 segundos">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="7" font-weight="700" font-family="system-ui">10</text></svg>
+      </button>
+    </div>
+
+    <div class="top-bar" id="topBar">
+      <div class="top-left">
+        <button class="icon-btn" id="topBackBtn" type="button" title="Salir del reproductor">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <div class="movie-title" id="movieTitle">{{TITLE}}</div>
+      </div>
+      <div class="top-right">
+        <button class="health-dot-btn" id="healthDotBtn" type="button" aria-label="Estado de la transmisión">
+          <span class="health-dot-core"></span>
+          <span class="health-dot-tip" id="healthDotTip"></span>
+        </button>
+        <button class="viewer-pill" id="viewerCountBtn" type="button" aria-label="Personas conectadas">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span id="viewerCountText">1</span>
+        </button>
+        <button class="icon-btn" id="lockCtrlBtn" type="button" style="display:none" title="Permitir / bloquear controles de invitados"></button>
+        <button class="icon-btn" id="popoutBtn" type="button" title="Sacar PiP fuera de Discord (ventana flotante siempre encima)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+        </button>
+        <button class="icon-btn" id="returnCallBtn" type="button" title="Volver a la vista de la llamada">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+        </button>
+        <button class="icon-btn" id="closeRoomBtn" type="button" style="display:none" title="Cerrar sala">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="popover" id="popover"></div>
+
+    <div class="next-ep-card" id="nextEpCard" aria-live="polite">
+      <button class="next-ep-btn" id="nextEpBtn" type="button">
+        <span class="next-ep-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M5 5v14l10-7L5 5Zm12 0h2v14h-2V5Z"/></svg>
+        </span>
+        <span class="next-ep-meta">
+          <span class="next-ep-kicker" id="nextEpKicker">Siguiente episodio</span>
+          <span class="next-ep-label" id="nextEpLabel">S1E2</span>
+        </span>
+      </button>
+      <button class="next-ep-dismiss" id="nextEpDismiss" type="button" title="Ocultar" aria-label="Ocultar">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="warn-backdrop" id="dlWarnModal" role="dialog" aria-modal="true" aria-labelledby="dlWarnTitle">
+      <div class="warn-card">
+        <div class="warn-title" id="dlWarnTitle">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>Aviso antes de descargar</span>
+        </div>
+        <div class="warn-body">
+          La descarga se hace directamente desde tu dispositivo por <strong>red P2P (Magnet)</strong> para no afectar ni cortar el vídeo de la sala.<br><br>
+          • <strong>Fuente externa:</strong> el archivo puede venir de servidores de terceros o webs no verificadas.<br>
+          • <strong>Privacidad y operadora (ISP):</strong> sin protección, tu conexión puede ver que descargas este enlace y algunos operadores bloquean ciertos servidores.<br>
+          • <strong>Consejo fácil:</strong> activa una <strong>VPN gratuita como Cloudflare WARP (1.1.1.1)</strong> o <strong>ProtonVPN</strong> antes de descargar, o configura el <strong>DNS privado de AdGuard</strong> en tu móvil/PC.
+        </div>
+        <div class="warn-guide" id="dlDnsGuide">
+          <div><strong>1. Opción más fácil (VPN gratis que cifra DNS + descarga):</strong><br>Instala <strong>1.1.1.1 (Cloudflare WARP)</strong> o <strong>ProtonVPN</strong> y actívala con un toque antes de abrir el torrent.</div>
+          <div class="warn-guide-row">
+            <a class="warn-chip-btn" href="https://one.one.one.one/" target="_blank" rel="noopener noreferrer">Abrir Cloudflare WARP (1.1.1.1)</a>
+            <a class="warn-chip-btn" href="https://adguard-dns.io/es/public-dns.html" target="_blank" rel="noopener noreferrer">Guía oficial AdGuard DNS</a>
+          </div>
+          <div><strong>2. Cambiar DNS en Android (sin apps):</strong><br>Ajustes → <em>Redes e Internet / Conexiones</em> → <em>DNS privado</em> → <em>Nombre de host del proveedor</em> → pega:</div>
+          <div class="warn-guide-row">
+            <button class="warn-chip-btn" id="copyDnsHostBtn" type="button">Copiar: dns.adguard-dns.com</button>
+          </div>
+          <div><strong>3. DNS IPv4 (Windows / Router / Wi-Fi manual):</strong><br>Primario: <code>94.140.14.14</code> · Secundario: <code>94.140.15.15</code></div>
+          <div class="warn-guide-row">
+            <button class="warn-chip-btn" id="copyDnsIpv4Btn" type="button">Copiar: 94.140.14.14 / 94.140.15.15</button>
+          </div>
+          <div style="opacity:0.7;font-size:0.9em">Nota: ningún navegador permite cambiar el DNS del sistema automáticamente por seguridad; puedes copiarlo aquí en 1 toque.</div>
+        </div>
+        <div class="warn-actions">
+          <button class="warn-btn guide" id="dlWarnGuideBtn" type="button">Guía VPN y DNS</button>
+          <button class="warn-btn cancel" id="dlWarnCancel" type="button">Cancelar</button>
+          <button class="warn-btn confirm" id="dlWarnConfirm" type="button">Entiendo, descargar</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="osc" id="osc">
+      <div class="time-row">
+        <span id="curTime">00:00:00</span>
+        <span id="totalTime">00:00:00</span>
+      </div>
+
+      <div class="seek-wrap" id="seekWrap">
+        <div class="hover-time" id="hoverTime">00:00:00</div>
+        <div class="seek-track">
+          <div class="seek-buf" id="seekBuf"></div>
+          <div class="seek-fill" id="seekFill"></div>
+          <div class="seek-thumb" id="seekThumb"></div>
+        </div>
+      </div>
+
+      <div class="osc-row">
+        <div class="osc-group left">
+          <div class="vol-box">
+            <button class="icon-btn" id="muteBtn" type="button" title="Silenciar (M)"></button>
+            <input class="vol-slider" id="volSlider" type="range" min="0" max="1" step="0.01" value="0.5" title="Volumen" />
+            <span class="vol-pct" id="volPct">50%</span>
+          </div>
+        </div>
+
+        <div class="osc-group right">
+          <button class="icon-btn" id="statsBtn" type="button" title="Estadísticas de red y sala P2P">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
+          </button>
+          <button class="icon-btn" id="speedBtn" type="button" title="Velocidad de reproducción">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+          </button>
+          <button class="icon-btn" id="aspectBtn" type="button" title="Modo de pantalla (Original / Recortar / Estirar / Zoom)">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10h2v4H8M16 14h-2v-4h2"/></svg>
+          </button>
+          <button class="icon-btn" id="subBtn" type="button" title="Subtítulos y sincronía (C / Z / X)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm0 14H4V6h16v12ZM6 10h2v2H6v-2Zm0 4h8v2H6v-2Zm10 0h2v2h-2v-2Zm-6-4h8v2h-8v-2Z"/></svg>
+          </button>
+          <button class="icon-btn" id="audioBtn" type="button" title="Pista de audio">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>
+          </button>
+          <button class="icon-btn" id="pipBtn" type="button" title="Picture-in-Picture (clic izq. mover · clic der. redimensionar)">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button class="icon-btn" id="fsBtn" type="button" title="Pantalla completa (F)">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3Zm-2-4h2V7h3V5H5v5Zm12 7h-3v2h5v-5h-2v3ZM14 5v2h3v3h2V5h-5Z"/></svg>
+          </button>
+          <button class="icon-btn" id="moreBtn" type="button" title="Opciones de sala y reproductor">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>window.__CINEMACORD_BOOT__ = {{BOOT_JSON}};</script>
+</body>
+</html>

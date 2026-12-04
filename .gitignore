@@ -1,5 +1,7 @@
 node_modules/
 release-out/
+daemon/target/
+daemon/assets-gen/
 *.log
 *.tmp
 init_*.mp4

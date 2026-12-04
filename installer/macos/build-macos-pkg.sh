@@ -7,7 +7,7 @@ set -euo pipefail
 #   - Optional Vencord: installs/patches Vencord + CinemaCord
 #   - Optional Equicord: installs/patches Equicord + CinemaCord
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.3.0}"
 ADDON_DIST="${2:-$ROOT_DIR/release-out/addon-dist}"
 CLIENTS_DIST="${3:-$ROOT_DIR/release-out/clients-dist}"
 OUT_DIR="$ROOT_DIR/release-out/macos"
@@ -33,6 +33,9 @@ mkdir -p \
     "$WORK_DIR/resources"
 
 cp -Rf "$ADDON_DIST/"* "$WORK_DIR/core-root/Library/Application Support/CinemaCord/addon-dist/"
+if [ -f "$WORK_DIR/core-root/Library/Application Support/CinemaCord/addon-dist/bin/cinemacord-daemon" ]; then
+    chmod 755 "$WORK_DIR/core-root/Library/Application Support/CinemaCord/addon-dist/bin/cinemacord-daemon"
+fi
 cp -Rf "$CLIENTS_DIST/vencord-dist/"* "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/vencord-dist/"
 cp -f "$CLIENTS_DIST/equicord.asar" "$WORK_DIR/core-root/Library/Application Support/CinemaCord/clients/equicord.asar"
 cp -f "$ROOT_DIR/installer/assets/cinemacord.icns" "$WORK_DIR/core-root/Library/Application Support/CinemaCord/cinemacord.icns"
