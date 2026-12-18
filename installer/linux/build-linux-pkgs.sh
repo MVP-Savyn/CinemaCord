@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Builds CinemaCord-Linux.deb (and .rpm if rpmbuild is available)
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.4.0}"
 ADDON_DIST="${2:-$ROOT_DIR/release-out/addon-dist}"
 OUT_DIR="$ROOT_DIR/release-out/linux"
 WORK_DIR="$(mktemp -d)"
@@ -72,6 +72,8 @@ if command -v rpmbuild >/dev/null 2>&1; then
     mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
     tar -czf "$RPM_TOP/SOURCES/cinemacord-$VERSION.tar.gz" -C "$DEB_ROOT" usr
     cat > "$RPM_TOP/SPECS/cinemacord.spec" <<EOF
+%global debug_package %{nil}
+%global _enable_debug_package 0
 Name:           cinemacord
 Version:        $VERSION
 Release:        1%{?dist}
@@ -104,6 +106,6 @@ if [ -n "\${SUDO_USER:-}" ] && [ "\${SUDO_USER}" != "root" ]; then
 fi
 EOF
     rpmbuild --define "_topdir $RPM_TOP" -bb "$RPM_TOP/SPECS/cinemacord.spec"
-    cp -f "$RPM_TOP/RPMS/noarch/"*.rpm "$OUT_DIR/CinemaCord-Linux.rpm"
+    cp -f "$RPM_TOP/RPMS/x86_64/"*.rpm "$OUT_DIR/CinemaCord-Linux.rpm"
     echo "Built: $OUT_DIR/CinemaCord-Linux.rpm"
 fi
