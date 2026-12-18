@@ -20,6 +20,7 @@ declare module "electron" {
     export const app: {
         once(event: string, listener: () => void): void;
         getPath(name: string): string;
+        session?: any;
     };
     export const dialog: {
         showOpenDialog(win: any, options: any): Promise<{ canceled: boolean; filePaths: string[]; }>;
@@ -29,12 +30,20 @@ declare module "electron" {
         on(channel: string, listener: (event: any, ...args: any[]) => void): void;
         removeAllListeners(channel: string): void;
     };
+    export const shell: {
+        openExternal(url: string): Promise<void>;
+    };
     export class BrowserWindow {
         constructor(options?: any);
         webContents: {
             executeJavaScript(code: string): Promise<any>;
             getZoomFactor(): number;
             getURL(): string;
+            getUserAgent(): string;
+            setUserAgent(ua: string): void;
+            insertCSS?(css: string): Promise<string>;
+            on(event: string, listener: (...args: any[]) => void): void;
+            session?: any;
             setWindowOpenHandler(handler: (details: { url: string; }) => { action: "allow" | "deny"; overrideBrowserWindowOptions?: any; }): void;
         };
         contentView?: {
@@ -44,6 +53,8 @@ declare module "electron" {
         addBrowserView?(view: any): void;
         removeBrowserView?(view: any): void;
         loadURL(url: string): Promise<void>;
+        getBounds(): { x: number; y: number; width: number; height: number; };
+        setBounds(bounds: { x?: number; y?: number; width?: number; height?: number; }): void;
         show(): void;
         hide(): void;
         focus(): void;

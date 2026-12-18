@@ -1,6 +1,6 @@
 [package]
 name = "cinemacord-daemon"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "High-performance Rust streaming, BitTorrent, HLS RAM cache, SSE & Tunnel sidecar for CinemaCord"

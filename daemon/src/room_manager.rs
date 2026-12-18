@@ -1,4 +1,4 @@
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +17,7 @@ use crate::types::{
     StreamHealthInfo, StreamShareMode, StremioStreamItem, StremioSubtitleItem, SubtitleTrackMeta,
     SyncBarrierState, ViewerProfile,
 };
+use crate::youtube::SubtitleInfo as YoutubeSubtitleInfo;
 use crate::utils::{
     generate_room_code, generate_token, now_ms, sanitize_id, sanitize_viewer_avatar,
     sanitize_viewer_name,
@@ -34,6 +35,10 @@ pub struct SseClientEntry {
     pub name: String,
     pub avatar: Option<String>,
     pub is_host: bool,
+    pub last_drift_ms: Option<i64>,
+    pub last_rtt_ms: Option<u32>,
+    pub sync_state: Option<String>,
+    pub last_sync_report_ms: u64,
     pub direct_tx: mpsc::Sender<SseMessage>,
 }
 
@@ -76,6 +81,7 @@ pub struct CinemaRoom {
     pub host_buffering_until_ms: AtomicU64,
     pub revision: AtomicU64,
     pub allow_all_control: AtomicBool,
+    pub privileged_viewers: DashSet<String>,
     pub p2p_enabled: AtomicBool,
     pub viewers_override: RwLock<Option<usize>>,
     pub viewer_list_override: RwLock<Option<Vec<ViewerProfile>>>,
@@ -85,6 +91,7 @@ pub struct CinemaRoom {
     active_seek_cancel: Mutex<Option<CancellationToken>>,
     pending_seek_resume_paused: Mutex<Option<bool>>,
     pub clients: DashMap<String, SseClientEntry>,
+    pub last_viewer_sync_bcast_ms: AtomicU64,
     pub external_sub_map: DashMap<String, String>,
     pub broadcast_tx: broadcast::Sender<SseMessage>,
 }
@@ -125,14 +132,23 @@ impl CinemaRoom {
         if let Some(ov) = self.viewer_list_override.read().unwrap().clone() {
             return ov;
         }
+        let allow_all = self.allow_all_control.load(Ordering::Relaxed);
+        let now = now_ms();
         let mut list: Vec<ViewerProfile> = self
             .clients
             .iter()
-            .map(|e| ViewerProfile {
-                viewer_id: e.viewer_id.clone(),
-                name: e.name.clone(),
-                avatar: e.avatar.clone(),
-                is_host: e.is_host,
+            .map(|e| {
+                let fresh = e.last_sync_report_ms > 0 && now.saturating_sub(e.last_sync_report_ms) <= 15_000;
+                ViewerProfile {
+                    viewer_id: e.viewer_id.clone(),
+                    name: e.name.clone(),
+                    avatar: e.avatar.clone(),
+                    is_host: e.is_host,
+                    can_control: e.is_host || allow_all || self.privileged_viewers.contains(&e.viewer_id),
+                    drift_ms: if fresh { e.last_drift_ms } else { None },
+                    rtt_ms: if fresh { e.last_rtt_ms } else { None },
+                    sync_state: if fresh { e.sync_state.clone() } else { None },
+                }
             })
             .collect();
         list.sort_by(|a, b| b.is_host.cmp(&a.is_host).then_with(|| a.name.cmp(&b.name)));
@@ -159,6 +175,8 @@ pub struct RoomActionPayload {
     pub time_sec: Option<f64>,
     pub rate: Option<f64>,
     pub allow_all_control: Option<bool>,
+    pub target_viewer_id: Option<String>,
+    pub allow_control: Option<bool>,
     pub p2p_enabled: Option<bool>,
     pub audio_index: Option<usize>,
     pub paused: Option<bool>,
@@ -170,6 +188,8 @@ pub struct RoomActionPayload {
     pub name: Option<String>,
     pub avatar: Option<String>,
     pub host_secret: Option<String>,
+    pub rtt_ms: Option<u32>,
+    pub sync_state: Option<String>,
 }
 
 pub struct CinemaRoomManager {
@@ -192,6 +212,10 @@ pub struct CinemaRoomManager {
 }
 
 impl CinemaRoomManager {
+    pub fn guard(&self) -> Arc<ProcessGuard> {
+        self.guard.clone()
+    }
+
     pub fn new(
         media_port: u16,
         control_port: u16,
@@ -424,6 +448,7 @@ impl CinemaRoomManager {
             viewers,
             viewer_list: Some(viewer_list),
             allow_all_control: room.allow_all_control.load(Ordering::Relaxed),
+            privileged_viewer_ids: room.privileged_viewers.iter().map(|v| v.key().clone()).collect(),
             p2p_enabled: room.p2p_enabled.load(Ordering::Relaxed),
             sync_barrier: room.get_barrier_state(),
             health: Some(self.compute_room_health(room)),
@@ -477,6 +502,7 @@ impl CinemaRoomManager {
             host_buffering_until_ms: AtomicU64::new(0),
             revision: AtomicU64::new(1),
             allow_all_control: AtomicBool::new(false),
+            privileged_viewers: DashSet::new(),
             p2p_enabled: AtomicBool::new(self.default_p2p_swarm.load(Ordering::Relaxed)),
             viewers_override: RwLock::new(None),
             viewer_list_override: RwLock::new(None),
@@ -486,6 +512,7 @@ impl CinemaRoomManager {
             active_seek_cancel: Mutex::new(None),
             pending_seek_resume_paused: Mutex::new(None),
             clients: DashMap::new(),
+            last_viewer_sync_bcast_ms: AtomicU64::new(0),
             external_sub_map: DashMap::new(),
             broadcast_tx,
         });
@@ -713,6 +740,144 @@ impl CinemaRoomManager {
         self.start_media(room, media, stream, cancel).await
     }
 
+    /// Start YouTube Watch Together in lightweight IFrame Sync mode (zero restreaming, zero yt-dlp/FFmpeg)
+    pub async fn start_youtube_sync_media(
+        self: &Arc<Self>,
+        room: &Arc<CinemaRoom>,
+        video_id: String,
+        title: String,
+        thumbnail: Option<String>,
+    ) -> CinemaRoomSnapshot {
+        room.pipeline.stop().await;
+        room.external_sub_map.clear();
+        let poster = thumbnail
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video_id)));
+        let media = CinemaMediaInfo {
+            id: format!("youtube:{}", video_id),
+            media_type: MediaType::Movie,
+            title: if title.trim().is_empty() {
+                format!("YouTube ({})", video_id)
+            } else {
+                title
+            },
+            subtitle: Some("YouTube Watch Together".to_string()),
+            poster,
+            source_url: format!("https://www.youtube.com/watch?v={}", video_id),
+            is_youtube_sync: true,
+            youtube_video_id: Some(video_id),
+            ..Default::default()
+        };
+        *room.media.write().unwrap() = Some(media);
+        *room.paused.write().unwrap() = false;
+        *room.base_time_sec.write().unwrap() = 0.0;
+        *room.playback_rate.write().unwrap() = 1.0;
+        room.host_buffering_until_ms.store(0, Ordering::Relaxed);
+        room.updated_at_ms.store(now_ms(), Ordering::Relaxed);
+        room.revision.fetch_add(1, Ordering::SeqCst);
+        let snap = self.get_snapshot(room);
+        room.broadcast("state", &snap);
+        snap
+    }
+
+    /// Start YouTube media with dual video/audio URLs and subtitles
+    pub async fn start_youtube_media(
+        self: &Arc<Self>,
+        room: &Arc<CinemaRoom>,
+        media: CinemaMediaInfo,
+        _stream: StremioStreamItem,
+        input_source: MediaInputSource,
+        subtitles: Vec<YoutubeSubtitleInfo>,
+        cancel: &CancellationToken,
+    ) -> Result<CinemaRoomSnapshot, String> {
+        if cancel.is_cancelled() {
+            return Err("__CINEMACORD_CANCELLED__".to_string());
+        }
+
+        *room.media.write().unwrap() = Some(media.clone());
+        room.external_sub_map.clear();
+
+        // Convert YouTube subtitles to StremioSubtitleItem and populate
+        let stremio_subs: Vec<StremioSubtitleItem> = subtitles
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| StremioSubtitleItem {
+                id: format!("yt_{}", i),
+                url: s.url,
+                lang: s.lang,
+                label: s.label,
+                addon_name: "YouTube".to_string(),
+            })
+            .collect();
+        if !stremio_subs.is_empty() {
+            self.populate_external_subs(room, stremio_subs);
+        }
+
+        // Spawn parallel OpenSubtitles hash + subtitle addon fetch while FFmpeg probes & buffers!
+        let stremio_for_subs = self.stremio.clone();
+        let te_for_subs = self.torrent_engine.clone();
+        let ih_for_subs = media.info_hash.clone();
+        let src_for_subs = media.source_url.clone();
+        let media_type = media.media_type.clone();
+        let media_id = media.id.clone();
+        let subs_handle = tokio::spawn(async move {
+            if media_id.is_empty() || media_id == "direct" || media_id.starts_with("local:") || media_id.starts_with("youtube:") {
+                return Vec::new();
+            }
+            let hash_meta = stremio_for_subs
+                .compute_opensubtitles_hash(&te_for_subs, ih_for_subs.as_deref(), &src_for_subs)
+                .await;
+            stremio_for_subs
+                .get_subtitles_for_media(media_type, &media_id, &hash_meta)
+                .await
+        });
+
+        self.update_telemetry(|t| {
+            t.phase = "probing-media".to_string();
+            t.phase_label = "Analizando pistas de vídeo, audio y subtítulos...".to_string();
+            t.pct = 62;
+        });
+
+        let hls_info = room
+            .pipeline
+            .start(input_source, media.source_url.clone(), 0.0, cancel)
+            .await?;
+
+        self.update_telemetry(|t| {
+            t.phase = "preparing-pipeline".to_string();
+            t.phase_label = "Buffer RAM HLS listo".to_string();
+            t.pct = 88;
+            t.mode_label = match hls_info.mode {
+                PipelineMode::DirectPlay => "Direct Play · 0% CPU".to_string(),
+                PipelineMode::Remux => "Remux RAM · 0% CPU vídeo".to_string(),
+                PipelineMode::Transcode1080p => format!("Transcode 1080p ({})", hls_info.encoder),
+            };
+        });
+
+        // Give subtitles up to 1.2s; if still running, attach asynchronously & push state update
+        let room_for_late_subs = room.clone();
+        let mgr_for_late_subs = Arc::clone(self);
+        match tokio::time::timeout(Duration::from_millis(1200), subs_handle).await {
+            Ok(Ok(subs)) if !subs.is_empty() => {
+                self.populate_external_subs(room, subs);
+            }
+            Err(_) => {
+                // Subtitle fetch timed out on quick race — not critical, already detached
+            }
+            _ => {}
+        }
+        let _ = (room_for_late_subs, mgr_for_late_subs);
+
+        *room.paused.write().unwrap() = false;
+        *room.base_time_sec.write().unwrap() = hls_info.start_offset_sec;
+        room.updated_at_ms.store(now_ms(), Ordering::Relaxed);
+        room.revision.fetch_add(1, Ordering::SeqCst);
+
+        let snap = self.get_snapshot(room);
+        room.broadcast("state", &snap);
+        Ok(snap)
+    }
+
     pub async fn apply_playback_action(
         self: &Arc<Self>,
         room: &Arc<CinemaRoom>,
@@ -779,6 +944,23 @@ impl CinemaRoomManager {
                 room.broadcast("state", &snap);
                 Ok(snap)
             }
+            "set_viewer_control" => {
+                if let Some(tid) = payload.target_viewer_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let next = payload
+                        .allow_control
+                        .unwrap_or(!room.privileged_viewers.contains(tid));
+                    if next {
+                        room.privileged_viewers.insert(tid.to_string());
+                    } else {
+                        room.privileged_viewers.remove(tid);
+                    }
+                    room.revision.fetch_add(1, Ordering::SeqCst);
+                    let snap = self.get_snapshot(room);
+                    room.broadcast("state", &snap);
+                    return Ok(snap);
+                }
+                Ok(self.get_snapshot(room))
+            }
             "toggle_p2p" => {
                 let next = payload
                     .p2p_enabled
@@ -821,6 +1003,21 @@ impl CinemaRoomManager {
                         }
                     }
                     room.updated_at_ms.store(now_ms(), Ordering::Relaxed);
+                    let now = now_ms();
+                    let host_state = if is_buffering {
+                        "buffering"
+                    } else if *room.paused.read().unwrap() {
+                        "paused"
+                    } else {
+                        "synced"
+                    };
+                    for mut c in room.clients.iter_mut() {
+                        if c.is_host {
+                            c.last_drift_ms = Some(0);
+                            c.sync_state = Some(host_state.to_string());
+                            c.last_sync_report_ms = now;
+                        }
+                    }
                     let snap = self.get_snapshot(room);
                     room.broadcast(
                         "tick",
@@ -866,6 +1063,21 @@ impl CinemaRoomManager {
                     .unwrap_or(0.0);
                 let force_reanchor = payload.force_reanchor.unwrap_or(false);
                 room.host_buffering_until_ms.store(0, Ordering::Relaxed);
+                let is_yt_sync = room
+                    .media
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| m.is_youtube_sync)
+                    .unwrap_or(false);
+                if is_yt_sync {
+                    *room.base_time_sec.write().unwrap() = target;
+                    room.updated_at_ms.store(now_ms(), Ordering::Relaxed);
+                    room.revision.fetch_add(1, Ordering::SeqCst);
+                    let snap = self.get_snapshot(room);
+                    room.broadcast("state", &snap);
+                    return Ok(snap);
+                }
                 let was_paused = *room.paused.read().unwrap();
                 let (min_sec, max_sec, ended) = room.pipeline.get_available_range_sec();
                 let sess_info = room.pipeline.get_session_info();
@@ -1078,6 +1290,10 @@ impl CinemaRoomManager {
                 name: name.clone(),
                 avatar: avatar.clone(),
                 is_host,
+                last_drift_ms: if is_host { Some(0) } else { None },
+                last_rtt_ms: None,
+                sync_state: None,
+                last_sync_report_ms: 0,
                 direct_tx,
             },
         );
@@ -1244,6 +1460,13 @@ impl CinemaRoomManager {
             host_buffering_until_ms: AtomicU64::new(0),
             revision: AtomicU64::new(1),
             allow_all_control: AtomicBool::new(host_snap.allow_all_control),
+            privileged_viewers: {
+                let s = DashSet::new();
+                for id in &host_snap.privileged_viewer_ids {
+                    s.insert(id.clone());
+                }
+                s
+            },
             p2p_enabled: AtomicBool::new(false),
             viewers_override: RwLock::new(Some(host_snap.viewers)),
             viewer_list_override: RwLock::new(host_snap.viewer_list.clone()),
@@ -1253,6 +1476,7 @@ impl CinemaRoomManager {
             active_seek_cancel: Mutex::new(None),
             pending_seek_resume_paused: Mutex::new(None),
             clients: DashMap::new(),
+            last_viewer_sync_bcast_ms: AtomicU64::new(0),
             external_sub_map: DashMap::new(),
             broadcast_tx,
         });
@@ -1287,7 +1511,7 @@ impl CinemaRoomManager {
             )
         } else if remote_media.source_url.starts_with("http://") || remote_media.source_url.starts_with("https://") {
             (
-                MediaInputSource::HttpUrl { url: remote_media.source_url.clone() },
+                MediaInputSource::HttpUrl { url: remote_media.source_url.clone(), is_youtube: false },
                 remote_media.source_url.clone(),
             )
         } else {
@@ -1459,6 +1683,10 @@ impl CinemaRoomManager {
         }
         *remote.latest_remote_snap.lock().unwrap() = rsnap.clone();
         room.allow_all_control.store(rsnap.allow_all_control, Ordering::Relaxed);
+        room.privileged_viewers.clear();
+        for id in &rsnap.privileged_viewer_ids {
+            room.privileged_viewers.insert(id.clone());
+        }
         *room.playback_rate.write().unwrap() = rsnap.playback_rate;
         *room.viewers_override.write().unwrap() = Some(rsnap.viewers.max(1));
         if let Some(vl) = rsnap.viewer_list {

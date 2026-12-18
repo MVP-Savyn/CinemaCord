@@ -334,6 +334,10 @@ pub struct CinemaMediaInfo {
     pub trackers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_episode: Option<NextEpisodeInfo>,
+    #[serde(default)]
+    pub is_youtube_sync: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_video_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +359,14 @@ pub struct ViewerProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     pub is_host: bool,
+    #[serde(default)]
+    pub can_control: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +403,8 @@ pub struct CinemaRoomSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer_list: Option<Vec<ViewerProfile>>,
     pub allow_all_control: bool,
+    #[serde(default)]
+    pub privileged_viewer_ids: Vec<String>,
     pub p2p_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_barrier: Option<SyncBarrierState>,
@@ -506,6 +520,8 @@ impl LaunchTelemetry {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeOptionsPatch {
     pub allow_hevc_passthrough: Option<bool>,
+    pub safe_https_only: Option<bool>,
+    pub vpn_guard_torrents: Option<bool>,
     pub language_priority1: Option<String>,
     pub language_priority2: Option<String>,
     pub subtitle_priority1: Option<String>,

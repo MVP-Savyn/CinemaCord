@@ -50,7 +50,8 @@ pub fn set_allow_hevc_passthrough(enabled: bool) {
 pub enum MediaInputSource {
     Torrent { info_hash: String },
     LocalFile { path: PathBuf },
-    HttpUrl { url: String },
+    HttpUrl { url: String, is_youtube: bool },
+    DualHttpUrl { video_url: String, audio_url: String },
 }
 
 impl MediaInputSource {
@@ -69,11 +70,23 @@ impl MediaInputSource {
         if source_url.starts_with("http://") || source_url.starts_with("https://") {
             Self::HttpUrl {
                 url: source_url.to_string(),
+                is_youtube: false,
             }
         } else {
             Self::LocalFile {
                 path: PathBuf::from(source_url),
             }
+        }
+    }
+
+    pub fn youtube_dual_url(video_url: String, audio_url: String) -> Self {
+        Self::DualHttpUrl { video_url, audio_url }
+    }
+
+    pub fn youtube_single_url(url: String) -> Self {
+        Self::HttpUrl {
+            url,
+            is_youtube: true,
         }
     }
 }
@@ -351,7 +364,25 @@ pub async fn probe_media_source(
         "-show_chapters".into(),
     ];
     if input_url_or_path.starts_with("http://") || input_url_or_path.starts_with("https://") {
-        if let Some(tok) = auth_token {
+        let is_googlevideo = input_url_or_path.contains("googlevideo.com");
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+        if is_googlevideo {
+            // For googlevideo.com, use User-Agent and reconnect flags
+            args.extend([
+                "-user_agent".into(),
+                ua.to_string(),
+                "-reconnect".into(),
+                "1".into(),
+                "-reconnect_streamed".into(),
+                "1".into(),
+                "-reconnect_on_network_error".into(),
+                "1".into(),
+                "-reconnect_on_http_error".into(),
+                "4xx,5xx".into(),
+            ]);
+        } else if let Some(tok) = auth_token {
+            // For other HTTP sources (including paced endpoint), use auth token
             args.push("-headers".into());
             args.push(format!("X-CinemaCord-Token: {}\r\n", tok));
         }
@@ -591,7 +622,23 @@ async fn probe_preceding_keyframe_sec(
         "csv=p=0".into(),
     ];
     if input_url.starts_with("http://") || input_url.starts_with("https://") {
-        if let Some(tok) = auth_token {
+        let is_googlevideo = input_url.contains("googlevideo.com");
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+        if is_googlevideo {
+            args.extend([
+                "-user_agent".into(),
+                ua.to_string(),
+                "-reconnect".into(),
+                "1".into(),
+                "-reconnect_streamed".into(),
+                "1".into(),
+                "-reconnect_on_network_error".into(),
+                "1".into(),
+                "-reconnect_on_http_error".into(),
+                "4xx,5xx".into(),
+            ]);
+        } else if let Some(tok) = auth_token {
             args.push("-headers".into());
             args.push(format!("X-CinemaCord-Token: {}\r\n", tok));
         }
@@ -828,6 +875,33 @@ impl SharedHlsPipeline {
         if self.force_compat_h264.load(Ordering::Relaxed) {
             return PipelineMode::Transcode1080p;
         }
+
+        // YouTube sources MUST use HLS pipeline (NOT DirectPlay) because:
+        // 1. P2P WebRTC Swarm in watch/player.js only works over HLS segments (.m4s)
+        // 2. DirectPlay would saturate host's Cloudflare tunnel for all guests
+        // 3. Subtitles (CC) only work with HLS pipeline
+        let is_youtube = matches!(source, MediaInputSource::DualHttpUrl { .. } | MediaInputSource::HttpUrl { is_youtube: true, .. });
+        if is_youtube {
+            // Check if video/audio codecs are compatible with remux (H.264/AAC)
+            // If VP9/Opus or other non-standard codecs, force transcode to H.264/AAC
+            let vc = meta.video_codec.as_str();
+            let ac = meta.audio_tracks.first().map(|a| a.codec.as_str()).unwrap_or("");
+            let is_h264 = matches!(vc, "h264" | "avc1");
+            let is_aac = matches!(ac, "aac" | "mp4a");
+            let is_8bit = is_standard_8bit_yuv420(
+                meta.video_pix_fmt.as_deref(),
+                meta.video_profile.as_deref(),
+            );
+            let bitrate_ok = meta.bitrate_bps == 0 || meta.bitrate_bps <= REMUX_MAX_BITRATE_BPS;
+
+            if is_h264 && is_aac && is_8bit && bitrate_ok {
+                return PipelineMode::Remux;
+            } else {
+                // Force transcode for VP9, Opus, HEVC, or high bitrate
+                return PipelineMode::Transcode1080p;
+            }
+        }
+
         let vc = meta.video_codec.as_str();
         let is_8bit = is_standard_8bit_yuv420(
             meta.video_pix_fmt.as_deref(),
@@ -1035,6 +1109,7 @@ impl SharedHlsPipeline {
                 .run_hls_ffmpeg(
                     &ffmpeg,
                     &meta,
+                    &source,
                     start_offset_sec,
                     current_epoch,
                     mode,
@@ -1063,6 +1138,7 @@ impl SharedHlsPipeline {
         self: &Arc<Self>,
         ffmpeg: &Path,
         meta: &ProbedMediaMeta,
+        source: &MediaInputSource,
         start_offset_sec: f64,
         current_epoch: u32,
         mode: PipelineMode,
@@ -1073,10 +1149,24 @@ impl SharedHlsPipeline {
     ) -> Result<HlsSessionInfo, String> {
         let paced_url = self.paced_input_url(current_epoch);
         let mut effective_start_sec = start_offset_sec;
+
+        // For YouTube DualHttpUrl, we use direct URLs and probe them for keyframes
+        // For other sources, use the paced endpoint
+        let is_youtube_dual = matches!(source, MediaInputSource::DualHttpUrl { .. });
+        let probe_url = if is_youtube_dual {
+            if let MediaInputSource::DualHttpUrl { video_url, .. } = source {
+                video_url.clone()
+            } else {
+                paced_url.clone()
+            }
+        } else {
+            paced_url.clone()
+        };
+
         if mode == PipelineMode::Remux && start_offset_sec > 0.5 {
             if let Some(kf) = probe_preceding_keyframe_sec(
                 &self.guard,
-                &paced_url,
+                &probe_url,
                 Some(&self.auth_token),
                 start_offset_sec,
                 cancel,
@@ -1136,42 +1226,192 @@ impl SharedHlsPipeline {
             "2".into(),
         ];
 
-        if effective_start_sec > 0.5 {
-            if mode == PipelineMode::Remux {
-                args.push("-noaccurate_seek".into());
-                let target = if effective_start_sec < start_offset_sec {
-                    effective_start_sec + 0.04
-                } else {
-                    effective_start_sec
-                };
-                args.push("-ss".into());
-                args.push(format!("{:.3}", target));
-            } else {
-                args.push("-ss".into());
-                args.push(format!("{:.3}", effective_start_sec));
+        // Handle input arguments based on source type
+        let (input_args, video_map, audio_map) = match source {
+            MediaInputSource::DualHttpUrl { video_url, audio_url } => {
+                // For YouTube dual URL: two inputs with -ss before each, map video from input 0, audio from input 1
+                let mut input_args = Vec::new();
+
+                // Add googlevideo.com specific headers for both video and audio URLs
+                // These must be set before each -i for the respective input
+                let is_googlevideo = video_url.contains("googlevideo.com") || audio_url.contains("googlevideo.com");
+                let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+                if effective_start_sec > 0.5 {
+                    if mode == PipelineMode::Remux {
+                        input_args.push("-noaccurate_seek".into());
+                        let target = if effective_start_sec < start_offset_sec {
+                            effective_start_sec + 0.04
+                        } else {
+                            effective_start_sec
+                        };
+                        // -ss before BOTH inputs
+                        input_args.push("-ss".into());
+                        input_args.push(format!("{:.3}", target));
+                    } else {
+                        input_args.push("-ss".into());
+                        input_args.push(format!("{:.3}", effective_start_sec));
+                    }
+                }
+                input_args.extend([
+                    "-analyzeduration".into(),
+                    if is_seek { "400000" } else { "800000" }.into(),
+                    "-probesize".into(),
+                    if is_seek { "500000" } else { "1000000" }.into(),
+                ]);
+                if mode == PipelineMode::Transcode1080p && use_cuda_hw {
+                    input_args.extend([
+                        "-hwaccel".into(),
+                        "cuda".into(),
+                        "-hwaccel_output_format".into(),
+                        "cuda".into(),
+                    ]);
+                }
+                // Input 0: video - add headers before -i for googlevideo.com
+                if is_googlevideo {
+                    input_args.extend([
+                        "-user_agent".into(),
+                        ua.to_string(),
+                        "-reconnect".into(),
+                        "1".into(),
+                        "-reconnect_streamed".into(),
+                        "1".into(),
+                        "-reconnect_on_network_error".into(),
+                        "1".into(),
+                        "-reconnect_on_http_error".into(),
+                        "4xx,5xx".into(),
+                    ]);
+                }
+                input_args.extend(["-i".into(), video_url.clone()]);
+                // -ss before second input
+                if effective_start_sec > 0.5 {
+                    if mode == PipelineMode::Remux {
+                        input_args.push("-noaccurate_seek".into());
+                        let target = if effective_start_sec < start_offset_sec {
+                            effective_start_sec + 0.04
+                        } else {
+                            effective_start_sec
+                        };
+                        input_args.push("-ss".into());
+                        input_args.push(format!("{:.3}", target));
+                    } else {
+                        input_args.push("-ss".into());
+                        input_args.push(format!("{:.3}", effective_start_sec));
+                    }
+                }
+                input_args.extend([
+                    "-analyzeduration".into(),
+                    if is_seek { "400000" } else { "800000" }.into(),
+                    "-probesize".into(),
+                    if is_seek { "500000" } else { "1000000" }.into(),
+                ]);
+                // Input 1: audio - add headers before -i for googlevideo.com
+                if is_googlevideo {
+                    input_args.extend([
+                        "-user_agent".into(),
+                        ua.to_string(),
+                        "-reconnect".into(),
+                        "1".into(),
+                        "-reconnect_streamed".into(),
+                        "1".into(),
+                        "-reconnect_on_network_error".into(),
+                        "1".into(),
+                        "-reconnect_on_http_error".into(),
+                        "4xx,5xx".into(),
+                    ]);
+                }
+                input_args.extend(["-i".into(), audio_url.clone()]);
+
+                (input_args, "0:v:0".to_string(), "1:a:0".to_string())
             }
-        }
+            _ => {
+                // Standard single input (Torrent, LocalFile, HttpUrl)
+                let mut input_args = Vec::new();
+                if effective_start_sec > 0.5 {
+                    if mode == PipelineMode::Remux {
+                        input_args.push("-noaccurate_seek".into());
+                        let target = if effective_start_sec < start_offset_sec {
+                            effective_start_sec + 0.04
+                        } else {
+                            effective_start_sec
+                        };
+                        input_args.push("-ss".into());
+                        input_args.push(format!("{:.3}", target));
+                    } else {
+                        input_args.push("-ss".into());
+                        input_args.push(format!("{:.3}", effective_start_sec));
+                    }
+                }
+                input_args.extend([
+                    "-analyzeduration".into(),
+                    if is_seek { "400000" } else { "800000" }.into(),
+                    "-probesize".into(),
+                    if is_seek { "500000" } else { "1000000" }.into(),
+                ]);
+                if mode == PipelineMode::Transcode1080p && use_cuda_hw {
+                    input_args.extend([
+                        "-hwaccel".into(),
+                        "cuda".into(),
+                        "-hwaccel_output_format".into(),
+                        "cuda".into(),
+                    ]);
+                }
+                // Add the input URL (paced endpoint for single input)
+                input_args.extend(["-i".into(), paced_url.clone()]);
+                let audio_index = chosen_audio.as_ref().map(|a| a.index).unwrap_or(0);
+                (input_args, "0:v:0".to_string(), format!("0:a:{}", audio_index))
+            }
+        };
 
-        args.extend([
-            "-analyzeduration".into(),
-            if is_seek { "400000" } else { "800000" }.into(),
-            "-probesize".into(),
-            if is_seek { "500000" } else { "1000000" }.into(),
-        ]);
+        args.extend(input_args);
+        // Map video and audio from appropriate inputs
+        args.extend(["-map".into(), video_map]);
+        args.extend(["-map".into(), audio_map]);
 
-        if mode == PipelineMode::Transcode1080p && use_cuda_hw {
-            args.extend([
-                "-hwaccel".into(),
-                "cuda".into(),
-                "-hwaccel_output_format".into(),
-                "cuda".into(),
-            ]);
-        }
+        // Handle audio encoding for dual URL case - after "-map 0:v:0 -map 1:a:0", audio is output stream a:0
+        let audio_codec_arg = if is_youtube_dual {
+            // For dual URL, audio from input 1 becomes output stream a:0 (second mapped stream)
+            if chosen_audio.as_ref().map(|a| a.codec == "aac" && a.channels <= 2).unwrap_or(false) {
+                vec!["-c:a:0".into(), "copy".into()]
+            } else {
+                vec![
+                    "-c:a:0".into(),
+                    "aac".into(),
+                    "-filter:a:0".into(),
+                    "aresample=async=1".into(),
+                    "-ar:a:0".into(),
+                    "48000".into(),
+                    "-ac:a:0".into(),
+                    "2".into(),
+                    "-b:a:0".into(),
+                    "192k".into(),
+                ]
+            }
+        } else {
+            // Standard single input
+            if let Some(a) = &chosen_audio {
+                if a.codec == "aac" && a.channels <= 2 {
+                    vec!["-c:a:0".into(), "copy".into()]
+                } else {
+                    vec![
+                        "-c:a:0".into(),
+                        "aac".into(),
+                        "-filter:a:0".into(),
+                        "aresample=async=1".into(),
+                        "-ar:a:0".into(),
+                        "48000".into(),
+                        "-ac:a:0".into(),
+                        "2".into(),
+                        "-b:a:0".into(),
+                        "192k".into(),
+                    ]
+                }
+            } else {
+                vec![]
+            }
+        };
 
-        args.extend(["-i".into(), paced_url, "-map".into(), "0:v:0".into()]);
-        if let Some(a) = &chosen_audio {
-            args.extend(["-map".into(), format!("0:a:{}", a.index)]);
-        }
+        args.extend(audio_codec_arg);
 
         if mode == PipelineMode::Remux {
             args.extend(["-c:v".into(), "copy".into()]);
@@ -1284,25 +1524,6 @@ impl SharedHlsPipeline {
                 "-max_muxing_queue_size".into(),
                 "1024".into(),
             ]);
-        }
-
-        if let Some(a) = &chosen_audio {
-            if a.codec == "aac" && a.channels <= 2 {
-                args.extend(["-c:a:0".into(), "copy".into()]);
-            } else {
-                args.extend([
-                    "-c:a:0".into(),
-                    "aac".into(),
-                    "-filter:a:0".into(),
-                    "aresample=async=1".into(),
-                    "-ar:a:0".into(),
-                    "48000".into(),
-                    "-ac:a:0".into(),
-                    "2".into(),
-                    "-b:a:0".into(),
-                    "192k".into(),
-                ]);
-            }
         }
 
         let stream_map = if chosen_audio.is_some() {
@@ -1911,12 +2132,16 @@ impl SharedHlsPipeline {
                 );
                 b.body(Body::from_stream(paced_stream)).unwrap()
             }
-            MediaInputSource::HttpUrl { url } => {
+            MediaInputSource::HttpUrl { url, is_youtube: _ } => {
                 let mut req = if is_head {
                     self.http.head(&url)
                 } else {
                     self.http.get(&url)
                 };
+                // Add User-Agent for googlevideo.com (YouTube) URLs
+                if url.contains("googlevideo.com") {
+                    req = req.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+                }
                 if let Some(rh) = range_header {
                     req = req.header("Range", rh);
                 }
@@ -1957,6 +2182,15 @@ impl SharedHlsPipeline {
                 } else {
                     b.body(Body::from_stream(byte_stream)).unwrap()
                 }
+            }
+            MediaInputSource::DualHttpUrl { .. } => {
+                // Dual HTTP URLs (YouTube) require FFmpeg to combine video+audio.
+                // They should not be accessed directly via /media - use HLS instead.
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from("Dual HTTP URLs require HLS pipeline. Use /hls endpoint."))
+                    .unwrap();
             }
         }
     }

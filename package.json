@@ -1,6 +1,6 @@
 {
   "name": "cinemacord",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Modo Cine integrado en llamadas de voz de Discord impulsado por sidecar Rust (librqbit), HLS/fMP4 en RAM y P2P WebRTC",
   "type": "module",
@@ -8,11 +8,12 @@
     "typecheck": "tsc --noEmit",
     "build:watch": "node addon/build-watch.mjs",
     "build:daemon": "node addon/build-daemon.mjs",
+    "build:vpn": "cd vpn-sidecar && go mod tidy && go build -ldflags=\"-s -w\" -o ../release-out/addon-dist/bin/cinemacord-vpn.exe .",
     "build:addon": "node addon/build-addon.mjs",
     "build:all": "npm run build:daemon && npm run build:addon",
     "test:daemon": "cargo test --manifest-path daemon/Cargo.toml",
     "build:clients": "node addon/fetch-clients.mjs",
-    "build:win": "npm run build:all && node addon/fetch-clients.mjs --force && \"%LOCALAPPDATA%\\Programs\\Inno Setup 6\\ISCC.exe\" /DMyAppVersion=0.3.0 installer/CinemaCord.iss",
+    "build:win": "npm run build:all && node addon/fetch-clients.mjs --force && \"%LOCALAPPDATA%\\Programs\\Inno Setup 6\\ISCC.exe\" /DMyAppVersion=0.4.0 installer/CinemaCord.iss",
     "dev:server": "node --experimental-strip-types dev/standalone-server.ts"
   },
   "devDependencies": {

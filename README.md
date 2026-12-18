@@ -50,6 +50,20 @@ Los instaladores detectan Discord / PTB / Canary y encadenan `CinemaCord` sobre 
 
 ---
 
+## Uso legal de Stremio y aviso de responsabilidad
+
+CinemaCord **no incluye ni preinstala addons de terceros**. De fábrica solo se conecta con la interfaz web oficial de Stremio y sus endpoints públicos de metadatos y subtítulos (`Cinemeta` y `OpenSubtitles v3`).
+
+Para utilizar la integración de Stremio dentro de los límites legales:
+- **Contenido en Dominio Público / Creative Commons:** addons de **Internet Archive / Public Domain Movies**, **PeerTube** o películas libres (p. ej. proyectos de Blender Foundation) servidos por HTTPS o torrent legal.
+- **Tu propio servidor multimedia personal:** addons puente hacia tu biblioteca privada en **Jellyfin**, **Plex** o **Emby**.
+- **Canales abiertos y gratuitos autorizados:** emisiones libres en abierto (TDT pública / FAST gratuitos / NASA TV) que sirvan streams HLS/HTTPS directos.
+- **Controles de seguridad integrados:** en los ajustes del plugin puedes activar **Modo Seguro (Solo HTTPS / Debrid)** para bloquear automáticamente enlaces P2P (`magnet:` / `.torrent`), y **Guardia VPN para torrents** para impedir descargas P2P sin una VPN activa.
+
+> **Aviso:** Cada usuario es único responsable de los addons externos que instale en su cuenta de Stremio y del cumplimiento de la legislación sobre derechos de autor vigente en su país al reproducir o compartir contenido.
+
+---
+
 ## Compilación desde el código fuente
 
 Requiere **Node.js 20+**:

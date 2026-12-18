@@ -1526,9 +1526,6 @@
   body.embed-mode.show-return-call:not(.popout-pip) #returnCallBtn { display: inline-flex !important; }
   #returnCallBtn.join-call { color: #4ade80; }
   #returnCallBtn.join-call:hover { color: #86efac; }
-  body:not(.pip-active) #popoutBtn,
-  body.popout-pip #popoutBtn,
-  body:not(.can-popout) #popoutBtn { display: none !important; }
   @media (max-width: 720px) {
     .pop-sub-grid { min-width: 0; flex-wrap: wrap; gap: 10px; }
     .pop-sub-list, .pop-sub-variants, .pop-sub-controls {
@@ -1564,6 +1561,12 @@
   }
   body.pip-active .stage { cursor: grab; }
   body.pip-active .osc, body.pip-active .top-bar { cursor: default; }
+  .stage.idle,
+  .stage.idle *,
+  body.pip-active .stage.idle,
+  body.pip-active .stage.idle * {
+    cursor: none !important;
+  }
   /* Compact / unfocused call tile: hide all controls so only clicking to open Focus view works */
   body.compact-tile .top-bar,
   body.compact-tile .osc,
@@ -1649,4 +1652,118 @@
   @media (max-width: 480px) {
     .osc-group, .osc-group.right { gap: calc(var(--ui-unit) * 0.42); }
     .vol-slider { width: clamp(58px, 22vw, 88px); }
+  }
+  /* YouTube IFrame Synchronized Mode */
+  .yt-sync-wrap {
+    position: absolute;
+    top: 42px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    background: #000000;
+  }
+  .yt-sync-wrap iframe,
+  .yt-sync-wrap #ytSyncMount {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+  }
+  .stage.yt-sync-mode video,
+  .stage.yt-sync-mode .osc,
+  .stage.yt-sync-mode .center-transport,
+  .stage.yt-sync-mode .sub-overlay {
+    display: none !important;
+  }
+  .stage.yt-sync-mode .top-bar {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    height: 42px !important;
+    padding: 0 12px !important;
+    background: #0c0d14 !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+    opacity: 1 !important;
+    transform: none !important;
+    z-index: 15 !important;
+    pointer-events: auto !important;
+    cursor: default !important;
+  }
+  .stage.yt-sync-mode .top-bar * {
+    cursor: default !important;
+  }
+  .stage.yt-sync-mode .top-bar button,
+  .stage.yt-sync-mode .top-bar button * {
+    cursor: pointer !important;
+  }
+  .viewer-lock-badge {
+    width: auto !important;
+    padding: 0 10px !important;
+    gap: 5px;
+    border-radius: 999px !important;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(235, 238, 250, 0.78);
+  }
+  .viewer-lock-badge.unlocked {
+    background: rgba(34, 197, 94, 0.18);
+    border-color: rgba(134, 239, 172, 0.42);
+    color: #bbf7d0;
+  }
+  .viewer-lock-text {
+    white-space: nowrap;
+  }
+  .viewer-perm-btn {
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.07);
+    color: rgba(230, 234, 248, 0.78);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+  .viewer-perm-btn:hover {
+    background: rgba(255, 255, 255, 0.15);
+  }
+  .viewer-perm-btn.granted {
+    background: rgba(34, 197, 94, 0.22);
+    border-color: rgba(134, 239, 172, 0.48);
+    color: #bbf7d0;
+  }
+  .viewer-ctrl-tag {
+    background: rgba(34, 197, 94, 0.20) !important;
+    color: #bbf7d0 !important;
+  }
+  .viewer-sync-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    letter-spacing: 0.01em;
+  }
+  .viewer-sync-pill.ok {
+    background: rgba(34, 197, 94, 0.18);
+    border: 1px solid rgba(74, 222, 128, 0.35);
+    color: #86efac;
+  }
+  .viewer-sync-pill.warn {
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(251, 191, 36, 0.38);
+    color: #fde68a;
+  }
+  .viewer-sync-pill.lag {
+    background: rgba(239, 68, 68, 0.20);
+    border: 1px solid rgba(248, 113, 113, 0.42);
+    color: #fca5a5;
   }

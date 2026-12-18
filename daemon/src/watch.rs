@@ -166,6 +166,7 @@ mod tests {
             viewers: 1,
             viewer_list: None,
             allow_all_control: false,
+            privileged_viewer_ids: vec![],
             p2p_enabled: true,
             sync_barrier: None,
             health: None,

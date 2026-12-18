@@ -175,6 +175,21 @@ export const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: initCopy.descriptions.allowHevcPassthrough,
         default: true
+    },
+    safeHttpsOnly: {
+        type: OptionType.BOOLEAN,
+        description: initCopy.descriptions.safeHttpsOnly,
+        default: false
+    },
+    vpnGuardTorrents: {
+        type: OptionType.BOOLEAN,
+        description: initCopy.descriptions.vpnGuardTorrents,
+        default: false
+    },
+    hideStremioLegalNotice: {
+        type: OptionType.BOOLEAN,
+        description: initCopy.descriptions.hideStremioLegalNotice,
+        default: false
     }
 });
 

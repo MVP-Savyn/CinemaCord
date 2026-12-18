@@ -177,6 +177,8 @@ export interface CinemaMediaInfo {
     fileIdx?: number;
     trackers?: string[];
     nextEpisode?: NextEpisodeInfo | null;
+    isYoutubeSync?: boolean;
+    youtubeVideoId?: string;
 }
 
 export interface SyncBarrierState {
@@ -287,4 +289,20 @@ export interface LaunchTelemetry {
     modeLabel: string;
     tunnelReady: boolean;
     error?: string;
+}
+
+// YouTube Watch Together
+export interface YouTubeSearchResult {
+    id: string;
+    title: string;
+    channel: string;
+    duration: string;
+    thumbnail: string;
+    isLive: boolean;
+}
+
+export interface SubtitleInfo {
+    lang: string;
+    label: string;
+    url: string;  // VTT URL
 }

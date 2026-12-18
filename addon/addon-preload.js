@@ -49,6 +49,9 @@
                     closeRoom() {
                         try { ipcRenderer.send("cinemacord:pip-close-room"); } catch {}
                     },
+                    backToYouTube() {
+                        try { ipcRenderer.send("cinemacord:pip-back-youtube"); } catch {}
+                    },
                     toggleFullscreen() {
                         try { ipcRenderer.send("cinemacord:pip-fs"); } catch {}
                     },

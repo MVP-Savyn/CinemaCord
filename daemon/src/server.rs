@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -14,6 +14,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,7 +22,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::hls_pipeline::set_allow_hevc_passthrough;
+use crate::hls_pipeline::{MediaInputSource, set_allow_hevc_passthrough};
 use crate::room_manager::{CinemaRoomManager, RoomActionPayload};
 use crate::tunnel::TunnelManager;
 use crate::types::{
@@ -30,6 +31,7 @@ use crate::types::{
 };
 use crate::utils::parse_local_media_filename;
 use crate::watch::{render_cinema_player_html, render_room_unavailable_html, serve_embedded_asset};
+use crate::youtube::{YouTubeManager, YouTubeSearchResponse};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,6 +40,7 @@ pub struct AppState {
     pub auth_token: String,
     pub rooms: Arc<CinemaRoomManager>,
     pub tunnel: Arc<TunnelManager>,
+    pub youtube: Arc<YouTubeManager>,
 }
 
 fn is_remote_tunnel_request(headers: &HeaderMap) -> bool {
@@ -68,8 +71,10 @@ pub fn build_public_router(state: AppState) -> Router {
         .route("/subs/{token}/ext/{sub_vtt}", get(handle_ext_sub))
         .route("/api/room/{token}/events", get(handle_sse_events))
         .route("/api/room/{token}/state", get(handle_room_state))
+        .route("/api/room/{token}/clock", get(handle_room_clock))
         .route("/api/room/{token}/action", post(handle_room_action))
         .route("/api/room/{token}/signal", post(handle_room_signal))
+        .route("/api/room/{token}/download", get(handle_room_download_get).head(handle_room_download_head))
         .route("/compat/stremio/settings", get(handle_compat_stremio_settings))
         .layer(cors_layer())
         .with_state(state)
@@ -120,6 +125,10 @@ pub fn build_control_router(state: AppState) -> Router {
         .route("/control/launch/local", post(ctrl_launch_local))
         .route("/control/launch/url", post(ctrl_launch_url))
         .route("/control/launch/cancel", post(ctrl_launch_cancel))
+        // YouTube routes
+        .route("/control/youtube/search", post(ctrl_youtube_search))
+        .route("/control/youtube/start", post(ctrl_youtube_start))
+        .route("/control/youtube/sync-start", post(ctrl_youtube_sync_start))
         .route("/control/mirror/join", post(ctrl_mirror_join))
         .route("/control/mirror/close", post(ctrl_mirror_close))
         .route("/control/session/close", post(ctrl_session_close))
@@ -331,6 +340,73 @@ async fn serve_direct_media(
     room.pipeline.serve_source_range(range, is_head, false, Some(epoch)).await
 }
 
+async fn handle_room_download_get(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_room_download(&state, &token, &headers, false).await
+}
+
+async fn handle_room_download_head(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_room_download(&state, &token, &headers, true).await
+}
+
+async fn serve_room_download(
+    state: &AppState,
+    token: &str,
+    headers: &HeaderMap,
+    is_head: bool,
+) -> Response {
+    let Some(room) = state.rooms.get_room(token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let epoch = room.pipeline.current_epoch();
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let mut resp = room.pipeline.serve_source_range(range, is_head, false, Some(epoch)).await;
+    if resp.status().is_success() {
+        let raw_title = room
+            .media
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "CinemaCord-Video".to_string());
+        let safe_name: String = raw_title
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == ' ' { c } else { '_' })
+            .collect();
+        let trimmed = safe_name.trim().trim_matches('.');
+        let ext = match resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+        {
+            ct if ct.contains("webm") => "webm",
+            ct if ct.contains("matroska") => "mkv",
+            ct if ct.contains("quicktime") => "mov",
+            _ => "mp4",
+        };
+        let filename = if trimmed.to_lowercase().ends_with(&format!(".{}", ext)) {
+            trimmed.to_string()
+        } else if trimmed.is_empty() {
+            format!("CinemaCord-Video.{}", ext)
+        } else {
+            format!("{}.{}", trimmed, ext)
+        };
+        if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", filename)) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+    }
+    resp
+}
+
 async fn handle_emb_sub(
     State(state): State<AppState>,
     AxumPath((token, idx_vtt)): AxumPath<(String, String)>,
@@ -489,6 +565,28 @@ async fn handle_room_state(
     Json(state.rooms.get_snapshot(&room)).into_response()
 }
 
+async fn handle_room_clock(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    let Some(room) = state.rooms.get_room(&token) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "closed": true, "error": "Sala no encontrada" })),
+        )
+            .into_response();
+    };
+    let paused = *room.paused.read().unwrap();
+    let rate = *room.playback_rate.read().unwrap();
+    Json(serde_json::json!({
+        "serverNowMs": crate::utils::now_ms(),
+        "expectedTimeSec": room.compute_expected_time(),
+        "paused": paused,
+        "playbackRate": rate
+    }))
+    .into_response()
+}
+
 async fn handle_room_action(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
@@ -506,10 +604,16 @@ async fn handle_room_action(
         || (!hdr_secret.is_empty() && hdr_secret == room.host_secret);
     let viewer_allowed_local = room.is_mirror && body.action == "switch_audio";
     let allow_all = room.allow_all_control.load(std::sync::atomic::Ordering::Relaxed);
+    let is_privileged = body
+        .viewer_id
+        .as_deref()
+        .map(|vid| room.privileged_viewers.contains(vid))
+        .unwrap_or(false);
 
     if !is_host
         && !allow_all
-        && !matches!(body.action.as_str(), "compat_transcode" | "seek_ready" | "set_profile")
+        && !is_privileged
+        && !matches!(body.action.as_str(), "compat_transcode" | "seek_ready" | "set_profile" | "viewer_sync")
         && !viewer_allowed_local
     {
         return (
@@ -519,7 +623,7 @@ async fn handle_room_action(
             .into_response();
     }
     if !is_host
-        && (matches!(body.action.as_str(), "toggle_control" | "toggle_p2p" | "host_tick" | "next_episode")
+        && (matches!(body.action.as_str(), "toggle_control" | "set_viewer_control" | "toggle_p2p" | "host_tick" | "next_episode")
             || (body.action == "close_room" && !room.is_mirror))
     {
         return (
@@ -527,6 +631,82 @@ async fn handle_room_action(
             Json(serde_json::json!({ "error": "Solo el host puede cambiar ajustes de la sala." })),
         )
             .into_response();
+    }
+
+    if body.action == "viewer_sync" {
+        let now = crate::utils::now_ms();
+        let expected_sec = room.compute_expected_time();
+        let paused = *room.paused.read().unwrap();
+        let rate = *room.playback_rate.read().unwrap();
+        let mut computed_drift_ms: Option<i64> = None;
+
+        if let Some(vid) = body.viewer_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let rtt_clamped = body.rtt_ms.map(|r| r.min(5000));
+            let half_rtt_sec = rtt_clamped.map(|r| (r as f64) / 2000.0).unwrap_or(0.0).min(1.5);
+            if let Some(pos) = body.time_sec.filter(|v| v.is_finite() && *v >= 0.0) {
+                let effective_pos = if paused { pos } else { pos + half_rtt_sec * rate };
+                computed_drift_ms = Some(((effective_pos - expected_sec) * 1000.0).round() as i64);
+            }
+            let clean_state = body.sync_state.as_deref().and_then(|s| match s {
+                "synced" | "catching_up" | "buffering" | "paused" => Some(s.to_string()),
+                _ => None,
+            });
+            let mut significant_change = false;
+            if let Some(mut entry) = room.clients.get_mut(vid) {
+                let prev_drift = entry.last_drift_ms;
+                let prev_state = entry.sync_state.clone();
+                if entry.is_host {
+                    entry.last_drift_ms = Some(0);
+                } else if computed_drift_ms.is_some() {
+                    entry.last_drift_ms = computed_drift_ms;
+                }
+                if rtt_clamped.is_some() {
+                    entry.last_rtt_ms = rtt_clamped;
+                }
+                if clean_state.is_some() {
+                    entry.sync_state = clean_state;
+                }
+                entry.last_sync_report_ms = now;
+                if prev_state != entry.sync_state
+                    || prev_drift
+                        .zip(entry.last_drift_ms)
+                        .map(|(a, b)| (a - b).abs() >= 250)
+                        .unwrap_or(true)
+                {
+                    significant_change = true;
+                }
+            }
+            let last_bcast = room.last_viewer_sync_bcast_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if (significant_change && now.saturating_sub(last_bcast) >= 900)
+                || now.saturating_sub(last_bcast) >= 2200
+            {
+                room.last_viewer_sync_bcast_ms
+                    .store(now, std::sync::atomic::Ordering::Relaxed);
+                let vlist = room.viewer_profiles();
+                let vcount = room
+                    .viewers_override
+                    .read()
+                    .unwrap()
+                    .unwrap_or_else(|| vlist.len().max(1));
+                room.broadcast(
+                    "viewers",
+                    &serde_json::json!({
+                        "viewers": vcount,
+                        "viewerList": vlist
+                    }),
+                );
+            }
+        }
+
+        return Json(serde_json::json!({
+            "ok": true,
+            "serverNowMs": now,
+            "expectedTimeSec": expected_sec,
+            "paused": paused,
+            "playbackRate": rate,
+            "driftMs": computed_drift_ms
+        }))
+        .into_response();
     }
 
     if body.action == "next_episode" {
@@ -688,12 +868,77 @@ async fn ctrl_health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+static SAFE_HTTPS_ONLY: AtomicBool = AtomicBool::new(false);
+static VPN_GUARD_TORRENTS: AtomicBool = AtomicBool::new(false);
+
+fn has_active_vpn_or_proxy() -> bool {
+    // 1. Check if local Go VPN sidecar proxy is reachable on 127.0.0.1:10808 (or configured addr)
+    let proxy_addr = std::env::var("CINEMACORD_VPN_PROXY")
+        .unwrap_or_else(|_| "127.0.0.1:10808".to_string());
+    if let Ok(sock_addr) = proxy_addr.parse::<std::net::SocketAddr>() {
+        if std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(120)).is_ok() {
+            return true;
+        }
+    }
+
+    // 2. Check active OS network interfaces for common VPN/tunnel adapters with a non-loopback IP
+    const VPN_HINTS: &[&str] = &[
+        "wireguard",
+        "wg",
+        "warp",
+        "cloudflare",
+        "proton",
+        "mullvad",
+        "nordlynx",
+        "openvpn",
+        "tailscale",
+        "wintun",
+        "tun",
+        "tap",
+        "psiphon",
+        "vpn",
+    ];
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    for (iface_name, data) in &networks {
+        let lower = iface_name.to_ascii_lowercase();
+        let looks_vpn = VPN_HINTS.iter().any(|h| {
+            if *h == "wg" || *h == "tun" || *h == "tap" {
+                lower == *h
+                    || lower.starts_with(&format!("{h}0"))
+                    || lower.starts_with(&format!("{h}1"))
+                    || lower.starts_with(&format!("{h}-"))
+                    || lower.starts_with(&format!("{h}_"))
+                    || lower.contains(&format!(" {h}"))
+            } else {
+                lower.contains(h)
+            }
+        });
+        if !looks_vpn {
+            continue;
+        }
+        let has_routable_ip = data
+            .ip_networks()
+            .iter()
+            .any(|net| !net.addr.is_loopback() && !net.addr.is_unspecified());
+        if has_routable_ip {
+            return true;
+        }
+    }
+    false
+}
+
 async fn ctrl_set_options(
     State(state): State<AppState>,
     Json(opts): Json<RuntimeOptionsPatch>,
 ) -> impl IntoResponse {
     if let Some(hevc) = opts.allow_hevc_passthrough {
         set_allow_hevc_passthrough(hevc);
+    }
+    if let Some(safe) = opts.safe_https_only {
+        SAFE_HTTPS_ONLY.store(safe, Ordering::Relaxed);
+    }
+    if let Some(vpn_guard) = opts.vpn_guard_torrents {
+        VPN_GUARD_TORRENTS.store(vpn_guard, Ordering::Relaxed);
     }
     let p1 = opts.language_priority1.or(opts.subtitle_priority1);
     let p2 = opts.language_priority2.or(opts.subtitle_priority2);
@@ -761,7 +1006,36 @@ async fn ctrl_launch_start(
     let title = body.media.title.clone();
     let subtitle = body.media.subtitle.clone();
     let logo = body.media.logo.clone();
-    let is_torrent = body.stream.info_hash.is_some();
+    let is_torrent = body.stream.info_hash.is_some()
+        || body
+            .stream
+            .url
+            .as_deref()
+            .map(|u| {
+                let low = u.trim().to_ascii_lowercase();
+                low.starts_with("magnet:") || low.ends_with(".torrent")
+            })
+            .unwrap_or(false);
+
+    if is_torrent && SAFE_HTTPS_ONLY.load(Ordering::Relaxed) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Modo Seguro (Solo HTTPS / Debrid) activo: los enlaces P2P/torrent están bloqueados. Usa un stream HTTPS directo o desactiva 'Modo Seguro' en ajustes de CinemaCord."
+            })),
+        )
+            .into_response();
+    }
+
+    if is_torrent && VPN_GUARD_TORRENTS.load(Ordering::Relaxed) && !has_active_vpn_or_proxy() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Guardia VPN activa: no se detectó ninguna VPN del sistema ni el proxy VPN local (127.0.0.1:10808). Conecta tu VPN o desactiva 'Guardia VPN' en ajustes de CinemaCord."
+            })),
+        )
+            .into_response();
+    }
 
     state.rooms.update_telemetry(|t| {
         *t = LaunchTelemetry::idle(t.seq);
@@ -955,6 +1229,318 @@ async fn ctrl_launch_url(
         }),
     )
     .await
+}
+
+// ============================================================================
+// YouTube Control Handlers
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YouTubeSearchPayload {
+    query: String,
+}
+
+async fn ctrl_youtube_search(
+    State(state): State<AppState>,
+    Json(body): Json<YouTubeSearchPayload>,
+) -> Response {
+    let query = body.query.trim();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Query vacío" })),
+        )
+            .into_response();
+    }
+
+    match state.youtube.search(query).await {
+        Ok(results) => Json(YouTubeSearchResponse { results }).into_response(),
+        Err(e) => {
+            let status = if e == "youtube_live" || e == "youtube_private" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (
+                status,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YouTubeSyncStartPayload {
+    video_id: String,
+    host_name: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default = "default_true")]
+    ensure_public_tunnel: bool,
+    #[serde(default)]
+    stream_mode: StreamShareMode,
+}
+
+async fn ctrl_youtube_sync_start(
+    State(state): State<AppState>,
+    Json(body): Json<YouTubeSyncStartPayload>,
+) -> Response {
+    let video_id = body.video_id.trim().to_string();
+    if video_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Video ID vacío" })),
+        )
+            .into_response();
+    }
+
+    let tunnel_fut = if body.ensure_public_tunnel {
+        let tun = state.tunnel.clone();
+        let mport = state.media_port;
+        Some(tokio::spawn(async move { tun.start_tunnel(mport).await }))
+    } else {
+        None
+    };
+
+    let room = state
+        .rooms
+        .create_or_get_active_room(&body.host_name, body.stream_mode)
+        .await;
+
+    let title = body
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("YouTube ({})", video_id));
+    let mut snap = state
+        .rooms
+        .start_youtube_sync_media(&room, video_id, title, body.thumbnail)
+        .await;
+
+    let tunnel = if let Some(handle) = tunnel_fut {
+        match tokio::time::timeout(Duration::from_millis(2500), handle).await {
+            Ok(Ok(t)) => {
+                if t.running && t.public_url.is_some() {
+                    state.rooms.set_public_url(t.public_url.clone());
+                    snap = state.rooms.get_snapshot(&room);
+                }
+                t
+            }
+            _ => {
+                let tun_bg = state.tunnel.clone();
+                let rooms_bg = state.rooms.clone();
+                let room_tok = room.token.clone();
+                let mport = state.media_port;
+                tokio::spawn(async move {
+                    let t = tun_bg.start_tunnel(mport).await;
+                    if t.running && t.public_url.is_some() {
+                        rooms_bg.set_public_url(t.public_url.clone());
+                        if let Some(r) = rooms_bg.get_room(&room_tok) {
+                            let updated = rooms_bg.get_snapshot(&r);
+                            r.broadcast("state", &updated);
+                        }
+                    }
+                });
+                state.tunnel.get_state()
+            }
+        }
+    } else {
+        state.tunnel.get_state()
+    };
+
+    state.rooms.update_telemetry(|t| {
+        t.active = false;
+        t.pct = 100;
+        t.phase = "ready".to_string();
+        t.phase_label = "Listo".to_string();
+    });
+
+    Json(serde_json::json!({
+        "snapshot": snap,
+        "hostSecret": room.host_secret,
+        "tunnel": tunnel,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YouTubeStartPayload {
+    video_id: String,
+    host_name: String,
+    #[serde(default = "default_true")]
+    ensure_public_tunnel: bool,
+    #[serde(default)]
+    stream_mode: StreamShareMode,
+    #[serde(default)]
+    cookies_path: Option<String>,
+}
+
+async fn ctrl_youtube_start(
+    State(state): State<AppState>,
+    Json(body): Json<YouTubeStartPayload>,
+) -> Response {
+    let video_id = body.video_id.trim();
+    if video_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Video ID vacío" })),
+        )
+            .into_response();
+    }
+
+    let video_info = match state.youtube.resolve_video(video_id, body.cookies_path.as_deref()).await {
+        Ok(info) => info,
+        Err(e) => {
+            let status = if e == "youtube_live" || e == "youtube_private" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return (
+                status,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    // Determine input source based on URLs
+    let input_source = if let (Some(video_url), Some(audio_url)) = (video_info.video_url.clone(), video_info.audio_url.clone()) {
+        MediaInputSource::DualHttpUrl { video_url, audio_url }
+    } else if let Some(single_url) = video_info.single_url.clone() {
+        MediaInputSource::HttpUrl { url: single_url, is_youtube: true }
+    } else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "No se pudieron extraer URLs de vídeo/audio" })),
+        )
+            .into_response();
+    };
+
+    // Create media info
+    let media = CinemaMediaInfo {
+        id: format!("youtube:{}", video_info.id),
+        media_type: MediaType::Movie,
+        title: video_info.title.clone(),
+        subtitle: Some(video_info.channel.clone()),
+        source_url: format!("https://youtube.com/watch?v={}", video_info.id),
+        poster: Some(video_info.thumbnail.clone()),
+        ..Default::default()
+    };
+
+    let stream = StremioStreamItem {
+        addon_name: "YouTube".to_string(),
+        title: Some(video_info.title.clone()),
+        url: None,
+        ..Default::default()
+    };
+
+    // Start room with the YouTube source
+    let cancel = state.rooms.begin_launch_token();
+    let host_name = body.host_name.clone();
+
+    state.rooms.update_telemetry(|t| {
+        *t = LaunchTelemetry::idle(t.seq);
+        t.active = true;
+        t.phase = "resolving-meta".to_string();
+        t.phase_label = "Preparando YouTube...".to_string();
+        t.pct = 12;
+        t.title = media.title.clone();
+        t.subtitle = media.subtitle.clone();
+        t.logo_url = media.poster.clone();
+        t.is_torrent = false;
+    });
+
+    // Launch Cloudflare Tunnel concurrently if requested
+    let tunnel_fut = if body.ensure_public_tunnel {
+        let tun = state.tunnel.clone();
+        let mport = state.media_port;
+        Some(tokio::spawn(async move { tun.start_tunnel(mport).await }))
+    } else {
+        None
+    };
+
+    let room = state
+        .rooms
+        .create_or_get_active_room(&host_name, body.stream_mode)
+        .await;
+
+    // Start media with YouTube source
+    let res = state
+        .rooms
+        .start_youtube_media(&room, media, stream, input_source, video_info.subtitles, &cancel)
+        .await;
+
+    let mut snap = match res {
+        Ok(s) => s,
+        Err(err) => {
+            if err != "__CINEMACORD_CANCELLED__" {
+                state.rooms.update_telemetry(|t| {
+                    t.active = false;
+                    t.phase = "error".to_string();
+                    t.error = Some(err.clone());
+                });
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    // Wait up to 2.5s extra for tunnel; if still negotiating, update asynchronously
+    let tunnel = if let Some(handle) = tunnel_fut {
+        match tokio::time::timeout(Duration::from_millis(2500), handle).await {
+            Ok(Ok(t)) => {
+                if t.running && t.public_url.is_some() {
+                    state.rooms.set_public_url(t.public_url.clone());
+                    snap = state.rooms.get_snapshot(&room);
+                }
+                t
+            }
+            _ => {
+                // Keep monitoring tunnel completion in background
+                let tun_bg = state.tunnel.clone();
+                let rooms_bg = state.rooms.clone();
+                let room_tok = room.token.clone();
+                let mport = state.media_port;
+                tokio::spawn(async move {
+                    let t = tun_bg.start_tunnel(mport).await;
+                    if t.running && t.public_url.is_some() {
+                        rooms_bg.set_public_url(t.public_url.clone());
+                        if let Some(r) = rooms_bg.get_room(&room_tok) {
+                            let updated = rooms_bg.get_snapshot(&r);
+                            r.broadcast("state", &updated);
+                        }
+                    }
+                });
+                state.tunnel.get_state()
+            }
+        }
+    } else {
+        state.tunnel.get_state()
+    };
+
+    state.rooms.update_telemetry(|t| {
+        t.active = false;
+        t.phase = "ready".to_string();
+        t.phase_label = "Listo".to_string();
+        t.pct = 100;
+        t.tunnel_ready = tunnel.running && tunnel.public_url.is_some();
+    });
+
+    Json(serde_json::json!({
+        "snapshot": snap,
+        "hostSecret": room.host_secret,
+        "tunnel": tunnel
+    }))
+    .into_response()
 }
 
 async fn ctrl_launch_cancel(State(state): State<AppState>) -> impl IntoResponse {
@@ -1218,7 +1804,7 @@ mod tests {
             media_port,
             control_port,
             auth_token.clone(),
-            guard,
+            guard.clone(),
             torrent,
             stremio,
         ));
@@ -1228,6 +1814,7 @@ mod tests {
             auth_token,
             rooms,
             tunnel,
+            youtube: Arc::new(YouTubeManager::new(guard)),
         };
         let cancel = CancellationToken::new();
         let c1 = cancel.clone();

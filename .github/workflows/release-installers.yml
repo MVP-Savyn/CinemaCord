@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.3.0)"
+        description: "Release version (e.g. 0.4.0)"
         required: false
-        default: "0.3.0"
+        default: "0.4.0"
 
 permissions:
   contents: write
@@ -134,7 +134,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = "${{ github.event.inputs.version || '0.3.0' }}"
+          $ver = "${{ github.event.inputs.version || '0.4.0' }}"
           if ("${{ github.ref_name }}".StartsWith("v")) {
             $ver = "${{ github.ref_name }}".TrimStart("v")
           }
@@ -162,7 +162,7 @@ jobs:
       - name: Build macOS .pkg Installer
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-${{ github.event.inputs.version || '0.3.0' }}}"
+          VER="${VER:-${{ github.event.inputs.version || '0.4.0' }}}"
           chmod +x installer/macos/build-macos-pkg.sh installer/macos/postinstall release-out/addon-dist/bin/cinemacord-daemon
           ./installer/macos/build-macos-pkg.sh "$VER" "release-out/addon-dist" "release-out/clients-dist"
       - uses: actions/upload-artifact@v4
@@ -188,7 +188,7 @@ jobs:
       - name: Build Linux .deb and .rpm packages
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-${{ github.event.inputs.version || '0.3.0' }}}"
+          VER="${VER:-${{ github.event.inputs.version || '0.4.0' }}}"
           chmod +x installer/linux/build-linux-pkgs.sh installer/linux/install.sh release-out/addon-dist/bin/cinemacord-daemon
           ./installer/linux/build-linux-pkgs.sh "$VER" "release-out/addon-dist"
       - uses: actions/upload-artifact@v4

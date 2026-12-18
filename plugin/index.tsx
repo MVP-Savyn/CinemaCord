@@ -7,7 +7,7 @@ import { React, showToast, UserStore } from "@webpack/common";
 
 import { getInitialPluginLang, PLUGIN_STRINGS, type PluginLang, SETTINGS_I18N } from "./i18n";
 import { applySettingsLocale, getPluginLang, onPluginLanguageChange, settings } from "./settings";
-import type { CinemaRoomSnapshot, StreamShareMode, StremioServerStatus, TunnelState } from "./types";
+import type { CinemaRoomSnapshot, StreamShareMode, StremioServerStatus, TunnelState, YouTubeSearchResult } from "./types";
 
 const t = () => PLUGIN_STRINGS[getPluginLang()];
 
@@ -15,7 +15,7 @@ const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\
 
 type BridgeEventEntry = {
     seq?: number;
-    kind?: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "pip-popout-closed" | "pip-presence" | "pip-hud" | "pip-volume" | "rpc-join";
+    kind?: "starting" | "started" | "error" | "escape" | "tunnel-ready" | "cancel" | "pip-popout-closed" | "pip-presence" | "pip-hud" | "pip-volume" | "rpc-join" | "youtube-video-selected";
     data?: any;
     error?: string;
 };
@@ -33,6 +33,8 @@ type NativeApi = {
     }>;
     setRuntimeOptions: (opts: {
         allowHevcPassthrough?: boolean;
+        safeHttpsOnly?: boolean;
+        vpnGuardTorrents?: boolean;
         streamMode?: StreamShareMode;
         languagePriority1?: string;
         languagePriority2?: string;
@@ -67,6 +69,14 @@ type NativeApi = {
     }) => Promise<{ ok: boolean; }>;
     updatePipPopoutAspectRatio: (ratio: number) => Promise<{ ok: boolean; }>;
     closePipPopoutWindow: () => Promise<{ ok: boolean; }>;
+    // YouTube Watch Together — Native BrowserWindow
+    openYouTubeWindow: (hostName: string, bounds?: { x?: number; y?: number; width?: number; height?: number; }) => Promise<{ ok: boolean; seq: number }>;
+    closeYouTubeWindow: () => Promise<{ ok: boolean }>;
+    getYouTubeCookies: () => Promise<{ cookiesPath: string }>;
+    // YouTube Watch Together (legacy DOM modal - kept for fallback)
+    youtubeSearch: (query: string) => Promise<YouTubeSearchResult[]>;
+    startCinemaFromYouTube: (hostName: string, videoId: string, ensurePublicTunnel?: boolean) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
+    startYouTubeSyncRoom: (hostName: string, videoId: string, title?: string, thumbnail?: string, ensurePublicTunnel?: boolean) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
 };
 
 function getNative(): NativeApi | null {
@@ -386,6 +396,8 @@ async function launchLocalFileInCall(filePath: string, trigger: "chat" | "voice"
     try {
         void native.setRuntimeOptions?.({
             allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+            safeHttpsOnly: Boolean(settings.store.safeHttpsOnly),
+            vpnGuardTorrents: Boolean(settings.store.vpnGuardTorrents),
             streamMode: "tunnel",
             languagePriority1: String(settings.store.languagePriority1 || "Español"),
             languagePriority2: String(settings.store.languagePriority2 || "English"),
@@ -421,12 +433,14 @@ async function pickAndLaunchLocalFile(trigger: "chat" | "voice" = "voice") {
     await launchLocalFileInCall(picked.filePath, trigger);
 }
 
-function openNativeStremio(trigger: "chat" | "voice" = "chat") {
+function launchNativeStremioWindow(trigger: "chat" | "voice" = "chat") {
     const native = getNative();
     if (!native) return;
     captureActiveChatTargets(trigger);
     void native.setRuntimeOptions?.({
         allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+        safeHttpsOnly: Boolean(settings.store.safeHttpsOnly),
+        vpnGuardTorrents: Boolean(settings.store.vpnGuardTorrents),
         streamMode: "tunnel",
         languagePriority1: String(settings.store.languagePriority1 || "Español"),
         languagePriority2: String(settings.store.languagePriority2 || "English"),
@@ -441,14 +455,96 @@ function openNativeStremio(trigger: "chat" | "voice" = "chat") {
     ).catch(() => {});
 }
 
+function openNativeStremio(trigger: "chat" | "voice" = "chat") {
+    if (settings.store.hideStremioLegalNotice) {
+        launchNativeStremioWindow(trigger);
+        return;
+    }
+
+    const s = t();
+    const existing = document.getElementById("cc-stremio-legal-backdrop");
+    if (existing) existing.remove();
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "cc-stremio-legal-backdrop";
+    backdrop.className = "cc-url-modal-backdrop";
+    backdrop.style.cssText = "position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(6,7,12,0.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);padding:16px;";
+
+    const modal = document.createElement("div");
+    modal.className = "cc-url-modal";
+    modal.style.cssText = "width:min(460px,92vw);background:#141620;border:1px solid rgba(255,255,255,0.14);border-radius:14px;padding:18px 20px;box-shadow:0 24px 64px rgba(0,0,0,0.65);color:#f5f3ff;display:flex;flex-direction:column;gap:12px;";
+    modal.onclick = e => e.stopPropagation();
+
+    const title = document.createElement("div");
+    title.className = "cc-url-modal-title";
+    title.style.cssText = "font-size:15px;font-weight:700;color:#ffffff;";
+    title.textContent = s.stremioLegalTitle;
+
+    const desc = document.createElement("p");
+    desc.className = "cc-url-modal-desc";
+    desc.style.cssText = "font-size:13px;line-height:1.55;color:rgba(236,232,255,0.86);margin:0;";
+    desc.textContent = s.stremioLegalBody;
+
+    const actions = document.createElement("div");
+    actions.className = "cc-url-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "cc-url-btn cancel";
+    cancelBtn.textContent = s.cancel;
+
+    const dontShowBtn = document.createElement("button");
+    dontShowBtn.type = "button";
+    dontShowBtn.className = "cc-url-btn pick";
+    dontShowBtn.textContent = s.stremioLegalDontShow;
+
+    const continueBtn = document.createElement("button");
+    continueBtn.type = "button";
+    continueBtn.className = "cc-url-btn confirm";
+    continueBtn.textContent = s.stremioLegalContinue;
+
+    const closeModal = () => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeModal();
+        }
+    };
+
+    cancelBtn.onclick = () => closeModal();
+    dontShowBtn.onclick = () => {
+        settings.store.hideStremioLegalNotice = true;
+        closeModal();
+        launchNativeStremioWindow(trigger);
+    };
+    continueBtn.onclick = () => {
+        closeModal();
+        launchNativeStremioWindow(trigger);
+    };
+    backdrop.onclick = ev => {
+        if (ev.target === backdrop) closeModal();
+    };
+
+    actions.append(cancelBtn, dontShowBtn, continueBtn);
+    modal.append(title, desc, actions);
+    backdrop.append(modal);
+    document.body.append(backdrop);
+    window.addEventListener("keydown", onKey, true);
+}
+
 const MODE_ICONS = {
     tunnel: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9.5 12.2l1.8 1.8 3.4-3.6"/></svg>',
     torrent: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 4 14 11 14 10 22 20 10 13 10 13 2"/></svg>',
-    local: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>'
+    local: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10 9.5 15.5 12 10 14.5 10 9.5" fill="currentColor" stroke="none"/></svg>',
+    youtube: '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>'
 };
 
 async function stopCurrentCinemaSession() {
     clearCinemaRichPresence();
+    void deleteSharedInviteMessages();
     sessionConnectedVoiceId = null;
     voiceDisconnectSeenAtMs = null;
     const wasHost = activityState.isHost;
@@ -465,8 +561,8 @@ async function stopCurrentCinemaSession() {
     activityState.maximized = false;
     activityState.pip = false;
     activityState.popoutPip = false;
-    await getNative()?.closePipPopoutWindow?.().catch(() => {});
     ensureTileMountAndRender();
+    await getNative()?.closePipPopoutWindow?.().catch(() => {});
     if (wasHost) {
         await getNative()?.closeCinemaSession?.().catch(() => {});
     } else if (wasMirror) {
@@ -512,7 +608,7 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
 
     const makeCard = (opts: {
         iconSvg: string;
-        accent: "tunnel" | "torrent" | "best";
+        accent: "tunnel" | "torrent" | "best" | "youtube";
         titleText: string;
         badgeText: string;
         descText: string;
@@ -575,6 +671,23 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
         }
     });
 
+    const optYouTube = makeCard({
+        iconSvg: MODE_ICONS.youtube,
+        accent: "youtube",
+        titleText: s.youtubeCardTitle,
+        badgeText: s.youtubeCardBadge,
+        descText: s.youtubeCardDesc,
+        onClick: () => {
+            closeModal();
+            const native = getNative();
+            if (native) {
+                native.openYouTubeWindow(getHostDisplayName()).catch(err => {
+                    showToast?.(`${t().toastErrorPrefix}${err?.message || String(err)}`);
+                });
+            }
+        }
+    });
+
     const hasActiveSession = Boolean(activityState.joined || activityState.loading);
     if (hasActiveSession) {
         const activeLabel = makeSectionLabel(activityState.isHost ? s.activeHostSection : s.activeViewerSection);
@@ -622,6 +735,7 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     grid.append(
         makeSectionLabel(s.sourceSection),
         optStremio,
+        optYouTube,
         optLocal
     );
     card.append(title, grid);
@@ -629,6 +743,292 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     backdrop.onclick = closeModal;
     document.body.appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
+}
+
+/* ============================================================================
+ * YouTube Watch Together Modal (DOM-only, no Electron windows)
+ * Glassmorphism catalog with 16:9 thumbnails, skeleton loading, fixed header
+ * ==========================================================================*/
+async function openYouTubeModal(trigger: "chat" | "voice" = "chat") {
+    const s = t();
+    // Remove any existing modal
+    document.getElementById("cc-youtube-modal-backdrop")?.remove();
+    document.getElementById("cc-youtube-toast")?.remove();
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "cc-youtube-modal-backdrop";
+    backdrop.className = "cc-youtube-modal-backdrop";
+
+    const modal = document.createElement("div");
+    modal.id = "cc-youtube-modal";
+    modal.className = "cc-youtube-modal";
+    // Prevent clicks inside modal from closing backdrop
+    modal.onclick = e => e.stopPropagation();
+
+    const closeModal = () => {
+        window.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            closeModal();
+        }
+    };
+
+    // Fixed header with search
+    const header = document.createElement("div");
+    header.className = "cc-youtube-header";
+
+    const headerTop = document.createElement("div");
+    headerTop.className = "cc-youtube-header-top";
+
+    const titleEl = document.createElement("h2");
+    titleEl.className = "cc-youtube-title";
+    titleEl.textContent = s.youtubeModalTitle;
+
+    // Close button
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "cc-youtube-close-btn";
+    closeBtn.setAttribute("aria-label", "Cerrar");
+    closeBtn.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
+    closeBtn.onclick = closeModal;
+
+    headerTop.append(titleEl, closeBtn);
+
+    const inputWrap = document.createElement("div");
+    inputWrap.className = "cc-youtube-input-wrap";
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "cc-youtube-input";
+    input.placeholder = s.youtubeSearchPlaceholder;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+
+    const searchBtn = document.createElement("button");
+    searchBtn.type = "button";
+    searchBtn.className = "cc-youtube-search-btn";
+    searchBtn.setAttribute("aria-label", "Buscar");
+    searchBtn.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>`;
+
+    inputWrap.append(input, searchBtn);
+    header.append(headerTop, inputWrap);
+
+    // Results area with scroll
+    const resultsWrap = document.createElement("div");
+    resultsWrap.id = "cc-youtube-results";
+    resultsWrap.className = "cc-youtube-results";
+
+    // Loading overlay (centered)
+    const loadingOverlay = document.createElement("div");
+    loadingOverlay.className = "cc-youtube-loading-overlay";
+    loadingOverlay.style.display = "none";
+    loadingOverlay.innerHTML = `
+        <div class="cc-youtube-spinner"></div>
+        <span>${s.youtubeLoading}</span>
+    `;
+
+    modal.append(header, resultsWrap, loadingOverlay);
+    backdrop.appendChild(modal);
+    backdrop.onclick = closeModal;
+    document.body.appendChild(backdrop);
+    window.addEventListener("keydown", onKey, true);
+
+    // Retry state
+    let retryCount = 0;
+    const MAX_RETRIES = 4;
+    let currentAbortController: AbortController | null = null;
+    let isSearching = false;
+
+    // Toast helper
+    const showToast = (msg: string, isError: boolean = true) => {
+        const existing = document.getElementById("cc-youtube-toast");
+        existing?.remove();
+        const toast = document.createElement("div");
+        toast.id = "cc-youtube-toast";
+        toast.className = `cc-youtube-toast ${isError ? "error" : "success"}`;
+        toast.textContent = msg;
+        document.body.appendChild(toast);
+        requestAnimationFrame(() => toast.classList.add("show"));
+        setTimeout(() => {
+            toast.classList.remove("show");
+            setTimeout(() => toast.remove(), 200);
+        }, 4000);
+    };
+
+    // Skeleton cards for loading state
+    const renderSkeletons = (count: number = 8) => {
+        resultsWrap.innerHTML = "";
+        resultsWrap.classList.add("skeleton");
+        for (let i = 0; i < count; i++) {
+            const card = document.createElement("div");
+            card.className = "cc-youtube-skeleton";
+            card.innerHTML = `
+                <div class="cc-youtube-skeleton-thumb"></div>
+                <div class="cc-youtube-skeleton-title"></div>
+                <div class="cc-youtube-skeleton-meta"></div>
+            `;
+            resultsWrap.appendChild(card);
+        }
+    };
+
+    const clearSkeletons = () => {
+        resultsWrap.classList.remove("skeleton");
+    };
+
+    const renderResults = (results: YouTubeSearchResult[]) => {
+        clearSkeletons();
+        resultsWrap.innerHTML = "";
+        if (results.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "cc-youtube-empty";
+            empty.textContent = s.youtubeNoResults;
+            resultsWrap.appendChild(empty);
+            return;
+        }
+        const grid = document.createElement("div");
+        grid.className = "cc-youtube-grid";
+        for (const video of results) {
+            const item = document.createElement("button");
+            item.type = "button";
+            item.className = "cc-youtube-result-item";
+            item.setAttribute("role", "option");
+            item.setAttribute("aria-label", `${video.title}, ${video.channel}, ${video.duration}`);
+
+            const thumbWrap = document.createElement("div");
+            thumbWrap.className = "cc-youtube-thumb-wrap";
+
+            const thumb = document.createElement("img");
+            thumb.className = "cc-youtube-thumb";
+            thumb.src = video.thumbnail;
+            thumb.alt = "";
+            thumb.loading = "lazy";
+            thumb.draggable = false;
+
+            // Duration badge
+            const durationBadge = document.createElement("span");
+            durationBadge.className = "cc-youtube-duration";
+            durationBadge.textContent = video.duration;
+
+            thumbWrap.append(thumb, durationBadge);
+
+            const info = document.createElement("div");
+            info.className = "cc-youtube-result-info";
+
+            const titleDiv = document.createElement("div");
+            titleDiv.className = "cc-youtube-result-title";
+            titleDiv.textContent = video.title;
+
+            const meta = document.createElement("div");
+            meta.className = "cc-youtube-result-meta";
+            meta.textContent = video.channel;
+
+            info.append(titleDiv, meta);
+            item.append(thumbWrap, info);
+
+            item.onclick = async () => {
+                if (video.isLive) {
+                    showToast(s.youtubeErrorLive, true);
+                    return;
+                }
+                // Immediate loading screen transition
+                activityState.loading = true;
+                activityState.loadingLogo = video.thumbnail;
+                activityState.loadingBg = video.thumbnail;
+                activityState.loadingPct = 0;
+                activityState.title = video.title;
+                ensureTileMountAndRender();
+
+                closeModal();
+                const native = getNative();
+                if (!native) return;
+                try {
+                    const res = await native.startCinemaFromYouTube(getHostDisplayName(), video.id);
+                    applyStartedRoom(res);
+                    showToast(s.youtubeStarted, false);
+                } catch (err: any) {
+                    activityState.loading = false;
+                    ensureTileMountAndRender();
+                    const msg = err?.message || String(err);
+                    if (msg.includes("private") || msg.includes("age-restricted") || msg.includes("deleted")) {
+                        showToast(s.youtubeErrorPrivate, true);
+                    } else {
+                        showToast(s.youtubeErrorExtract, true);
+                    }
+                }
+            };
+
+            grid.appendChild(item);
+        }
+        resultsWrap.appendChild(grid);
+    };
+
+    const doSearch = async (queryOverride?: string) => {
+        if (currentAbortController) currentAbortController.abort();
+        currentAbortController = new AbortController();
+        isSearching = true;
+
+        const rawQuery = (queryOverride ?? input.value).trim();
+        const query = rawQuery || "__trending__";
+
+        renderSkeletons(8);
+
+        try {
+            const native = getNative();
+            if (!native) return;
+            const results = await native.youtubeSearch(query);
+            loadingOverlay.style.display = "none";
+
+            // Filter out live streams
+            const filtered = results.filter(r => !r.isLive);
+            if (filtered.length === 0 && results.length > 0) {
+                showToast(s.youtubeErrorLive, true);
+                renderResults([]);
+                isSearching = false;
+                return;
+            }
+            renderResults(filtered);
+        } catch (err: any) {
+            loadingOverlay.style.display = "none";
+            const msg = err?.message || String(err);
+            console.error("[CinemaCord] YouTube search error:", msg);
+            const isTransient = msg.includes("network") || msg.includes("timeout") || msg.includes("5") ||
+                               msg.includes("fetch") || msg.includes("connection") || msg.includes("ECONN");
+            if (isTransient && retryCount < MAX_RETRIES) {
+                retryCount++;
+                showToast(s.youtubeErrorRetry.replace("{n}", String(retryCount)), true);
+                setTimeout(() => doSearch(queryOverride), 800 * retryCount);
+            } else if (msg.includes("private") || msg.includes("age-restricted") || msg.includes("deleted")) {
+                showToast(s.youtubeErrorPrivate, true);
+                renderResults([]);
+            } else {
+                showToast(s.youtubeErrorExtract, true);
+                renderResults([]);
+            }
+        } finally {
+            isSearching = false;
+        }
+    };
+
+    // Only search when pressing Enter or clicking search button
+    searchBtn.onclick = () => {
+        retryCount = 0;
+        void doSearch();
+    };
+
+    input.addEventListener("keydown", ev => {
+        if (ev.key === "Enter") {
+            ev.preventDefault();
+            retryCount = 0;
+            void doSearch();
+        }
+    });
+
+    // Focus input and immediately load YouTube home/trending catalog
+    requestAnimationFrame(() => input.focus());
+    void doSearch("__trending__");
 }
 
 /* ============================================================================
@@ -732,7 +1132,10 @@ function getCommonStores(): {
         selectChannel?: (opts: { guildId: string | null; channelId: string; }) => void;
         selectVoiceChannel?: (channelId: string | null) => void;
     };
-    RestAPI?: { post?: (opts: { url: string; body: any; }) => Promise<{ body?: any; }>; };
+    RestAPI?: {
+        post?: (opts: { url: string; body: any; }) => Promise<{ body?: any; }>;
+        del?: (opts: { url: string; }) => Promise<any>;
+    };
 } {
     const common = (window as unknown as { Vencord?: { Webpack?: { Common?: Record<string, any>; }; }; }).Vencord?.Webpack?.Common;
     const wp = (window as unknown as { Vencord?: { Webpack?: { findByProps?: (...props: string[]) => any; }; }; }).Vencord?.Webpack;
@@ -1032,7 +1435,40 @@ function pickLargestTileInCall(tiles: HTMLElement[], callRect: DOMRect): HTMLEle
     return best;
 }
 
+function isPrivateDmCallActive(callEl?: HTMLElement | null): boolean {
+    const { SelectedChannelStore, ChannelStore } = getCommonStores();
+    const voiceId = SelectedChannelStore?.getVoiceChannelId?.() || sessionConnectedVoiceId || null;
+    if (voiceId && ChannelStore?.getChannel) {
+        const ch = ChannelStore.getChannel(voiceId);
+        if (ch) {
+            // Discord DM (1) or Group DM (3) call (no guild_id): completely purge self-avatar tile mounting
+            if (ch.type === 1 || ch.type === 3 || !ch.guild_id) {
+                return true;
+            }
+            // Guild Voice (2) or Stage (13): normal server voice channel grid
+            if (ch.guild_id && (ch.type === 2 || ch.type === 13)) {
+                return false;
+            }
+        }
+    }
+    try {
+        if (/^\/channels\/@me\b/i.test(window.location.pathname || "")) {
+            return true;
+        }
+    } catch {}
+    if (callEl) {
+        const rect = callEl.getBoundingClientRect();
+        const inChatPane = Boolean(callEl.closest('[class*="chat_"]')) && Boolean(document.querySelector('[class*="messagesWrapper_"]'));
+        if (inChatPane && rect.height < window.innerHeight * 0.55) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function findSelfParticipantTile(callEl: HTMLElement): HTMLElement | null {
+    // Never substitute over a user avatar icon in a private DM / Group DM call
+    if (isPrivateDmCallActive(callEl)) return null;
     const topTiles = getTopVisibleCallTiles(callEl);
     if (topTiles.length === 0) return null;
     const callRect = callEl.getBoundingClientRect();
@@ -1157,10 +1593,13 @@ function getOptionalTurnConfig(): { urls: string; username?: string; credential?
 }
 
 function isInlineFloatingMode(callEl?: HTMLElement | null): boolean {
-    if (!activityState.joined || activityState.popoutPip) return false;
+    if ((!activityState.joined && !activityState.loading) || activityState.popoutPip) return false;
+    if (activityState.maximized) return false;
     if (activityState.pip) return true;
     const activeCall = callEl === undefined ? findVisibleCallContainer() : callEl;
-    return !activeCall;
+    if (!activeCall) return true;
+    if (isPrivateDmCallActive(activeCall)) return true;
+    return false;
 }
 
 function isCallTileCompact(callEl?: HTMLElement | null): boolean {
@@ -1244,7 +1683,7 @@ function ensureDefaultPipRect(): PipRect {
         return activityState.pipRect;
     }
     const ar = getPipAspectRatio();
-    const width = Math.min(520, Math.max(300, Math.round(window.innerWidth * 0.36)));
+    const width = Math.min(540, Math.max(360, Math.round(window.innerWidth * 0.38)));
     const height = Math.round(width / ar);
     const rect = clampPipRect({
         left: window.innerWidth - width - 24,
@@ -1629,8 +2068,9 @@ function ensureTileMountAndRender() {
     }
 
     const callEl = findVisibleCallContainer();
-    observeCallContainerResize(callEl);
-    const hasContent = activityState.loading || (activityState.joined && activityState.embedUrl) || (activityState.inviteUrl && callEl);
+    const privateDmCall = Boolean(callEl && isPrivateDmCallActive(callEl));
+    observeCallContainerResize(privateDmCall ? null : callEl);
+    const hasContent = activityState.loading || (activityState.joined && activityState.embedUrl) || (activityState.inviteUrl && callEl && !privateDmCall);
 
     // While popped out into external OS always-on-top window, restore self tile & avoid duplicate inline audio
     if (!hasContent || activityState.popoutPip) {
@@ -1644,7 +2084,7 @@ function ensureTileMountAndRender() {
         root.className = "cc-activity-tile";
         root.addEventListener("mousedown", ev => {
             if (!isInlineFloatingMode() || !tileRootEl) return;
-            if ((ev.target as Element | null)?.closest?.(".cc-pip-handle")) return;
+            if ((ev.target as Element | null)?.closest?.(".cc-pip-handle, .cc-tile-load-cancel")) return;
             if (ev.button === 2) {
                 ev.preventDefault();
                 ev.stopPropagation();
@@ -1678,7 +2118,7 @@ function ensureTileMountAndRender() {
         tileRootEl.style.display = "";
     }
 
-    if (activityState.joined && activityState.pip) {
+    if ((activityState.joined || activityState.loading) && !activityState.maximized && (activityState.pip || privateDmCall)) {
         anchoredTargetEl = null;
         removeGridSpacer();
         clearGridHostClasses();
@@ -1786,7 +2226,7 @@ function ensureTileMountAndRender() {
                 mountTileInto(document.body, tileRootEl);
             }
         }
-    } else if (activityState.joined) {
+    } else if (activityState.joined || activityState.loading) {
         anchoredTargetEl = null;
         removeGridSpacer();
         clearGridHostClasses();
@@ -1808,10 +2248,11 @@ function ensureTileMountAndRender() {
             tileRootEl.textContent = "";
             const iframe = document.createElement("iframe");
             iframe.className = "cc-activity-frame";
-            iframe.setAttribute("allow", "autoplay; fullscreen");
+            iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen; accelerometer; gyroscope; clipboard-write");
             iframe.setAttribute("allowfullscreen", "true");
             iframe.addEventListener("load", () => syncFrameHostState());
             tileRootEl.appendChild(iframe);
+            if (tileRootEl.classList.contains("pip-mode")) ensurePipResizeHandles(tileRootEl);
             tileFrameEl = iframe;
             loadedFrameSrc = "";
         }
@@ -1885,6 +2326,7 @@ function ensureTileMountAndRender() {
             brand.append(logoWrap, titleWrap);
             loadWrap.append(bgImg, cancelBtn, brand);
             tileRootEl.appendChild(loadWrap);
+            if (tileRootEl.classList.contains("pip-mode")) ensurePipResizeHandles(tileRootEl);
         }
 
         const pct = Math.max(8, Math.min(96, Number(activityState.loadingPct || 14)));
@@ -2188,7 +2630,7 @@ function openConnectionChoiceModal(
 
     const makeCard = (opts: {
         iconSvg: string;
-        accent: "tunnel" | "torrent" | "best";
+        accent: "tunnel" | "torrent" | "best" | "youtube";
         titleText: string;
         badgeText: string;
         badgeClass?: string;
@@ -2489,13 +2931,13 @@ function scanVisibleChatForInvite() {
     }
 }
 
-async function uploadPosterToChannel(channelId: string, posterUrl?: string): Promise<boolean> {
-    if (!posterUrl) return false;
+async function uploadPosterToChannel(channelId: string, posterUrl?: string): Promise<string | null> {
+    if (!posterUrl) return null;
     const { RestAPI } = getCommonStores();
-    if (!RestAPI?.post) return false;
+    if (!RestAPI?.post) return null;
     try {
         const img = await getNative()?.fetchPosterImage?.(posterUrl);
-        if (!img?.base64) return false;
+        if (!img?.base64) return null;
         const bin = atob(img.base64);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -2508,17 +2950,17 @@ async function uploadPosterToChannel(channelId: string, posterUrl?: string): Pro
             }
         });
         const att = slotRes?.body?.attachments?.[0];
-        if (!att?.upload_url || !att?.upload_filename) return false;
+        if (!att?.upload_url || !att?.upload_filename) return null;
 
         const putRes = await fetch(att.upload_url, {
             method: "PUT",
             headers: { "Content-Type": img.mime },
             body: blob
         });
-        if (!putRes.ok) return false;
+        if (!putRes.ok) return null;
 
         const nonce = String((BigInt(Date.now()) - 1420070400000n) << 22n);
-        await RestAPI.post({
+        const postRes: any = await RestAPI.post({
             url: `/channels/${channelId}/messages`,
             body: {
                 channel_id: channelId,
@@ -2533,10 +2975,24 @@ async function uploadPosterToChannel(channelId: string, posterUrl?: string): Pro
                 }]
             }
         });
-        return true;
+        return postRes?.body?.id ? String(postRes.body.id) : null;
     } catch (err) {
         console.warn("[CinemaCord] No se pudo subir la carátula al chat:", err);
-        return false;
+        return null;
+    }
+}
+
+const sharedInviteMessages: Array<{ channelId: string; messageId: string }> = [];
+
+async function deleteSharedInviteMessages() {
+    if (!sharedInviteMessages.length) return;
+    const { RestAPI } = getCommonStores();
+    const toDelete = sharedInviteMessages.splice(0, sharedInviteMessages.length);
+    if (!RestAPI?.del) return;
+    for (const msg of toDelete) {
+        try {
+            await RestAPI.del({ url: `/channels/${msg.channelId}/messages/${msg.messageId}` });
+        } catch {}
     }
 }
 
@@ -2544,15 +3000,39 @@ async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, tok
     if (!settings.store.autoShareLinkInChat || !shareUrl || !/^https:\/\//i.test(shareUrl)) return;
     if (lastSharedToken === token) return;
 
+    await deleteSharedInviteMessages();
+
     const s = t();
     const finalShareUrl = shareUrl;
     const msgContent = `🎬 **${finalTitle}**\n[${s.chatJoinLinkText}](${finalShareUrl})`;
+    const { RestAPI } = getCommonStores();
 
     const candidates = resolveTargetShareChannels();
     for (const channelId of candidates) {
         try {
-            await uploadPosterToChannel(channelId, posterUrl);
-            await sendMessage(channelId, { content: msgContent });
+            const posterMsgId = await uploadPosterToChannel(channelId, posterUrl);
+            if (posterMsgId) sharedInviteMessages.push({ channelId, messageId: posterMsgId });
+            let linkMsgId: string | null = null;
+            if (RestAPI?.post) {
+                try {
+                    const nonce = String((BigInt(Date.now()) - 1420070400000n) << 22n);
+                    const postRes: any = await RestAPI.post({
+                        url: `/channels/${channelId}/messages`,
+                        body: {
+                            channel_id: channelId,
+                            content: msgContent,
+                            nonce,
+                            flags: 0
+                        }
+                    });
+                    linkMsgId = postRes?.body?.id ? String(postRes.body.id) : null;
+                } catch {
+                    await sendMessage(channelId, { content: msgContent });
+                }
+            } else {
+                await sendMessage(channelId, { content: msgContent });
+            }
+            if (linkMsgId) sharedInviteMessages.push({ channelId, messageId: linkMsgId });
             lastSharedToken = token;
             try { showToast?.(s.toastInviteSent(finalTitle)); } catch {}
             return;
@@ -2722,12 +3202,60 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
             ensureTileMountAndRender();
         }
         showToast?.(`${t().toastErrorPrefix}${entry.error}`);
+    } else if (entry.kind === "youtube-video-selected" && entry.data) {
+        const d = entry.data as { videoId: string; title?: string; thumbnail?: string };
+        if (d.videoId) {
+            // Immediately show loading screen with thumbnail and title
+            activityState.loading = true;
+            activityState.loadingLogo = d.thumbnail || `https://i.ytimg.com/vi/${d.videoId}/hqdefault.jpg`;
+            activityState.loadingBg = d.thumbnail || `https://i.ytimg.com/vi/${d.videoId}/hqdefault.jpg`;
+            activityState.loadingPct = 0;
+            activityState.title = d.title || `YouTube Video ${d.videoId}`;
+            activityState.isHost = true;
+            activityState.joined = false;
+            activityState.embedUrl = null;
+            activityState.inviteUrl = null;
+            activityState.isMirror = false;
+            activityState.maximized = false;
+            activityState.pip = false;
+            ensureTileMountAndRender();
+            startLoadingTelemetryPoll();
+
+            // Start lightweight synchronized YouTube IFrame room (instant, zero restreaming, ad-free in Electron)
+            const native = getNative();
+            if (native) {
+                const launchPromise = typeof native.startYouTubeSyncRoom === "function"
+                    ? native.startYouTubeSyncRoom(getHostDisplayName(), d.videoId, d.title, d.thumbnail, true)
+                    : native.startCinemaFromYouTube(getHostDisplayName(), d.videoId, true);
+                launchPromise
+                    .then(res => {
+                        if (res?.snapshot) {
+                            void applyStartedRoom(res);
+                        }
+                    })
+                    .catch(err => {
+                        stopLoadingTelemetryPoll();
+                        activityState.loading = false;
+                        activityState.loadingLogo = "";
+                        activityState.loadingBg = "";
+                        activityState.loadingPct = 12;
+                        activityState.isHost = false;
+                        ensureTileMountAndRender();
+                        const msg = err?.message || String(err);
+                        showToast?.(`${t().toastErrorPrefix}${msg}`);
+                    });
+            }
+        }
     } else if (entry.kind === "pip-popout-closed") {
         const reason = String(entry.data?.reason || "dock");
         activityState.popoutPip = false;
         activityState.pip = false;
-        if (reason === "close") {
+        if (reason === "close" || reason === "back-youtube") {
+            if (reason === "back-youtube") {
+                void getNative()?.openYouTubeWindow?.(getHostDisplayName()).catch(() => {});
+            }
             clearCinemaRichPresence();
+            void deleteSharedInviteMessages();
             sessionConnectedVoiceId = null;
             voiceDisconnectSeenAtMs = null;
             const wasHost = activityState.isHost;
@@ -2872,6 +3400,8 @@ function openUrlLauncherModal() {
                 captureActiveChatTargets("voice");
                 void native.setRuntimeOptions?.({
                     allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+                    safeHttpsOnly: Boolean(settings.store.safeHttpsOnly),
+                    vpnGuardTorrents: Boolean(settings.store.vpnGuardTorrents),
                     streamMode: "tunnel",
                     languagePriority1: String(settings.store.languagePriority1 || "Español"),
                     languagePriority2: String(settings.store.languagePriority2 || "English"),
@@ -3202,6 +3732,10 @@ function onGlobalWindowMessage(ev: MessageEvent) {
             ? ev.data.url
             : undefined;
         void getNative()?.openExternalStremioWindow?.(getHostDisplayName(), true, "tunnel", nextUrl).catch(() => {});
+    } else if (cmd === "backToYouTube" || cmd === "openYouTubeCatalog") {
+        // Instantly bring back the warm YouTube catalog window and cleanly close the current stream/room
+        void getNative()?.openYouTubeWindow?.(getHostDisplayName()).catch(() => {});
+        void stopCurrentCinemaSession();
     } else if (cmd === "focusTile") {
         activityState.pip = false;
         const callEl = findVisibleCallContainer();
@@ -3230,7 +3764,7 @@ function onGlobalWindowMessage(ev: MessageEvent) {
             return;
         }
         const callEl = findVisibleCallContainer();
-        if (callEl) {
+        if (callEl && !isPrivateDmCallActive(callEl)) {
             const selfTile = findSelfParticipantTile(callEl);
             const selfSurface = (selfTile && !tileHasActiveCamera(selfTile)) ? resolveSelfTileSurface(selfTile) : null;
             if (selfSurface) {
@@ -3255,6 +3789,7 @@ function onGlobalWindowMessage(ev: MessageEvent) {
         ensureTileMountAndRender();
     } else if (cmd === "close" || cmd === "ended") {
         clearCinemaRichPresence();
+        void deleteSharedInviteMessages();
         sessionConnectedVoiceId = null;
         voiceDisconnectSeenAtMs = null;
         const wasHost = activityState.isHost && cmd === "close";
@@ -3348,16 +3883,7 @@ export default definePlugin({
         const roomUrl = match[0];
         const meta = extractInviteMeta(message?.content, roomUrl);
         registerInviteFromChat(roomUrl, meta.title, meta.mode);
-        const s = t();
-        return (
-            <button
-                className="cc-chat-pill"
-                onClick={() => void joinActivityFromUrl(roomUrl, meta.title)}
-            >
-                <CinemaIcon width={16} height={16} />
-                <span>{meta.mode === "torrent-direct" ? s.chatPillP2p : s.chatPillTunnel}</span>
-            </button>
-        );
+        return null;
     },
     start() {
         applySettingsLocale(getPluginLang());
@@ -3390,6 +3916,8 @@ export default definePlugin({
 
         getNative()?.setRuntimeOptions?.({
             allowHevcPassthrough: Boolean(settings.store.allowHevcPassthrough),
+            safeHttpsOnly: Boolean(settings.store.safeHttpsOnly),
+            vpnGuardTorrents: Boolean(settings.store.vpnGuardTorrents),
             streamMode: "tunnel",
             languagePriority1: String(settings.store.languagePriority1 || "Español"),
             languagePriority2: String(settings.store.languagePriority2 || "English"),
@@ -3487,6 +4015,7 @@ export default definePlugin({
         }
         document.querySelectorAll("[data-cinemacord-call-btn]").forEach(el => el.remove());
         clearCinemaRichPresence();
+        void deleteSharedInviteMessages();
         void getNative()?.closePipPopoutWindow?.().catch(() => {});
         removeActivityTileDom();
     }

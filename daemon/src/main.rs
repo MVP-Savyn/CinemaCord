@@ -9,6 +9,7 @@ mod tunnel;
 mod types;
 mod utils;
 mod watch;
+mod youtube;
 
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -21,6 +22,7 @@ use crate::server::{build_control_router, build_public_router, AppState};
 use crate::stremio::StremioClient;
 use crate::torrent::TorrentEngine;
 use crate::tunnel::TunnelManager;
+use crate::youtube::YouTubeManager;
 use crate::types::StreamShareMode;
 use crate::utils::{cleanup_orphan_temp_dirs, generate_token};
 
@@ -125,12 +127,15 @@ async fn main() {
         stremio,
     ));
 
+    let youtube = Arc::new(YouTubeManager::new(guard.clone()));
+
     let state = AppState {
         media_port: actual_media_port,
         control_port: actual_control_port,
         auth_token,
         rooms: rooms.clone(),
         tunnel: tunnel.clone(),
+        youtube,
     };
 
     let pub_app = build_public_router(state.clone());

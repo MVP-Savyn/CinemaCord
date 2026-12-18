@@ -29,7 +29,6 @@
   const viewerCountBtn = document.getElementById("viewerCountBtn");
   const viewerCountText = document.getElementById("viewerCountText");
   const lockCtrlBtn = document.getElementById("lockCtrlBtn");
-  const popoutBtn = document.getElementById("popoutBtn");
   const returnCallBtn = document.getElementById("returnCallBtn");
   const closeRoomBtn = document.getElementById("closeRoomBtn");
   const osc = document.getElementById("osc");
@@ -118,10 +117,10 @@
       fwTitle: "Adelantar 10s (L / →)",
       fwAria: "Adelantar 10 segundos",
       topBackTitle: "Salir del reproductor",
+      topBackYouTubeTitle: "Volver al catálogo de YouTube",
       lockTitleDefault: "Permitir / bloquear controles de invitados",
       lockAllTitle: "Todos controlan (clic para bloquear)",
       lockHostOnlyTitle: "Solo tú controlas (clic para permitir a todos)",
-      popoutTitle: "Sacar PiP fuera de Discord (ventana flotante siempre encima)",
       returnCallTitle: "Volver a la vista de la llamada",
       joinCallTitle: "Unirse a la llamada",
       closeRoomTitle: "Cerrar sala",
@@ -212,6 +211,8 @@
       moreResync: "Re-sincronizar vídeo",
       osdSynced: "Sincronizado",
       moreDownload: "Descargar archivo (Magnet P2P)",
+      moreDownloadDirect: "Descargar archivo original",
+      moreDirectBadge: "MP4",
       moreZeroImpact: "Sin impacto",
       moreSpeed: "Velocidad",
       moreScreen: "Modo de pantalla",
@@ -242,7 +243,11 @@
       healthTorrentSlow: (peers, mbps) => "Torrent lento (" + peers + " peers · " + mbps + " MB/s)",
       healthTunnelCrowded: n => "Muchos usuarios en túnel (" + n + ")",
       healthBufferLow: "Búfer bajo · cargando",
-      healthStalling: "Transmisión inestable · reconectando"
+      healthStalling: "Transmisión inestable · reconectando",
+      syncBadgeOk: "✓ Sinc.",
+      syncBadgeBuf: "Búfer",
+      syncBadgePaused: "Pausa",
+      syncTooltip: (ms, rtt) => "Desfase: " + (ms >= 0 ? "+" : "") + ms + " ms" + (rtt != null ? (" · Ping: " + rtt + " ms") : "")
     },
     en: {
       guest: "Guest",
@@ -276,10 +281,10 @@
       fwTitle: "Forward 10s (L / →)",
       fwAria: "Forward 10 seconds",
       topBackTitle: "Exit player",
+      topBackYouTubeTitle: "Back to YouTube catalog",
       lockTitleDefault: "Allow / lock guest controls",
       lockAllTitle: "Everyone can control (click to lock)",
       lockHostOnlyTitle: "Only you can control (click to allow everyone)",
-      popoutTitle: "Pop out PiP outside Discord (always-on-top floating window)",
       returnCallTitle: "Return to call view",
       joinCallTitle: "Join voice call",
       closeRoomTitle: "Close room",
@@ -370,6 +375,8 @@
       moreResync: "Re-sync video",
       osdSynced: "Synced",
       moreDownload: "Download file (P2P Magnet)",
+      moreDownloadDirect: "Download original file",
+      moreDirectBadge: "MP4",
       moreZeroImpact: "Zero impact",
       moreSpeed: "Speed",
       moreScreen: "Screen mode",
@@ -400,7 +407,11 @@
       healthTorrentSlow: (peers, mbps) => "Slow torrent (" + peers + " peers · " + mbps + " MB/s)",
       healthTunnelCrowded: n => "Many viewers on tunnel (" + n + ")",
       healthBufferLow: "Low buffer · loading",
-      healthStalling: "Unstable stream · reconnecting"
+      healthStalling: "Unstable stream · reconnecting",
+      syncBadgeOk: "✓ Sync",
+      syncBadgeBuf: "Buffer",
+      syncBadgePaused: "Paused",
+      syncTooltip: (ms, rtt) => "Drift: " + (ms >= 0 ? "+" : "") + ms + " ms" + (rtt != null ? (" · Ping: " + rtt + " ms") : "")
     }
   };
 
@@ -446,7 +457,6 @@
     if (topBackBtn) topBackBtn.title = t.topBackTitle;
     if (viewerCountBtn) viewerCountBtn.setAttribute("aria-label", t.connectedViewers);
     if (lockCtrlBtn) lockCtrlBtn.title = t.lockTitleDefault;
-    if (popoutBtn) popoutBtn.title = t.popoutTitle;
     if (returnCallBtn) returnCallBtn.title = t.returnCallTitle;
     if (closeRoomBtn) closeRoomBtn.title = t.closeRoomTitle;
     if (muteBtn) muteBtn.title = t.muteTitle;
@@ -577,6 +587,11 @@
     netRouteKind: "tunnel",
     netRouteLabel: L().tunnel,
     netRttMs: null,
+    serverClockOffsetMs: null,
+    serverClockBestRttMs: Infinity,
+    lastClockCalibAtMs: 0,
+    lastViewerSyncSentAtMs: 0,
+    lastLocalDriftMs: 0,
     netFps: 0,
     lastFrameCount: 0,
     lastFrameSampleAt: 0,
@@ -659,6 +674,11 @@
     }
   } catch {}
   video.volume = desiredVolume;
+  try {
+    video.preservesPitch = true;
+    video.webkitPreservesPitch = true;
+    video.mozPreservesPitch = true;
+  } catch {}
   if (desiredVolume <= 0.001) {
     video.muted = true;
   }
@@ -831,7 +851,11 @@
   }
 
   function canControl() {
-    return state.isHost || Boolean(state.snapshot && state.snapshot.allowAllControl);
+    if (state.isHost) return true;
+    if (state.snapshot && state.snapshot.allowAllControl) return true;
+    const priv = state.snapshot && state.snapshot.privilegedViewerIds;
+    if (Array.isArray(priv) && state.viewerId && priv.includes(state.viewerId)) return true;
+    return false;
   }
 
   let osdTimer = null;
@@ -981,13 +1005,107 @@
     if (!snap) return 0;
     const base = Number(snap.expectedTimeSec || 0);
     if (snap.paused) return base;
+    const rate = Number(snap.playbackRate) || 1;
+    const snapServerMs = Number(snap.serverNowMs || 0);
+    if (state.serverClockOffsetMs !== null && Number.isFinite(state.serverClockOffsetMs) && snapServerMs > 0) {
+      const syncedNowMs = Date.now() + state.serverClockOffsetMs;
+      const elapsedSec = Math.max(0, Math.min(30, (syncedNowMs - snapServerMs) / 1000));
+      return base + elapsedSec * rate;
+    }
     const elapsed = Math.max(0, (performance.now() - state.lastSnapReceivedAtMs) / 1000);
-    return base + elapsed * (Number(snap.playbackRate) || 1);
+    return base + elapsed * rate;
   }
 
-  // Idle auto-hide OSC
+  function getActivePlaybackTimeSec() {
+    if (state.snapshot && state.snapshot.media && state.snapshot.media.isYoutubeSync && ytSyncPlayer && ytSyncReady) {
+      try {
+        const t = Number(ytSyncPlayer.getCurrentTime?.());
+        if (Number.isFinite(t) && t >= 0) return t;
+      } catch {}
+    }
+    return currentAbsTime();
+  }
+
+  function getActivePlaybackPaused() {
+    if (state.snapshot && state.snapshot.media && state.snapshot.media.isYoutubeSync && ytSyncPlayer && ytSyncReady) {
+      try {
+        const ps = ytSyncPlayer.getPlayerState?.();
+        return ps !== 1 && ps !== 3;
+      } catch {}
+    }
+    return Boolean(video.paused);
+  }
+
+  function getActiveSyncStateLabel(driftMs) {
+    if (state.rebuffering || isBarrierLocked()) return "buffering";
+    if (state.snapshot && state.snapshot.media && state.snapshot.media.isYoutubeSync && ytSyncPlayer && ytSyncReady) {
+      try {
+        const ps = ytSyncPlayer.getPlayerState?.();
+        if (ps === 3) return "buffering";
+        if (ps !== 1) return "paused";
+      } catch {}
+    } else if (video.paused) {
+      return "paused";
+    }
+    return Math.abs(driftMs) <= 220 ? "synced" : "catching_up";
+  }
+
+  let clockCalibInFlight = false;
+  async function calibrateServerClock(samplesCount) {
+    const tok = state.snapshot && state.snapshot.token;
+    if (!tok || state.sessionEnded || clockCalibInFlight) return;
+    clockCalibInFlight = true;
+    const count = Math.max(1, Number(samplesCount) || 3);
+    try {
+      let bestSample = null;
+      for (let i = 0; i < count; i++) {
+        if (state.sessionEnded) break;
+        const t0 = performance.now();
+        const wall0 = Date.now();
+        const r = await fetch("/api/room/" + encodeURIComponent(tok) + "/clock", { cache: "no-store" });
+        const t1 = performance.now();
+        if (!r.ok) continue;
+        const d = await r.json().catch(() => null);
+        if (!d || typeof d.serverNowMs !== "number") continue;
+        const rtt = Math.max(1, t1 - t0);
+        const offset = d.serverNowMs - (wall0 + rtt / 2);
+        if (!bestSample || rtt < bestSample.rtt) {
+          bestSample = { rtt, offset, data: d };
+        }
+        if (i + 1 < count) await new Promise(res => setTimeout(res, 110));
+      }
+      if (bestSample) {
+        state.lastClockCalibAtMs = Date.now();
+        state.netRttMs = Math.round(bestSample.rtt);
+        if (state.serverClockOffsetMs === null || bestSample.rtt <= state.serverClockBestRttMs * 1.25) {
+          state.serverClockBestRttMs = Math.min(state.serverClockBestRttMs, bestSample.rtt);
+          state.serverClockOffsetMs = state.serverClockOffsetMs === null
+            ? bestSample.offset
+            : (state.serverClockOffsetMs * 0.65 + bestSample.offset * 0.35);
+        }
+        if (!state.isHost && state.snapshot && bestSample.data) {
+          state.snapshot.expectedTimeSec = Number(bestSample.data.expectedTimeSec || state.snapshot.expectedTimeSec || 0);
+          state.snapshot.serverNowMs = Number(bestSample.data.serverNowMs || 0);
+          state.snapshot.paused = Boolean(bestSample.data.paused);
+          state.snapshot.playbackRate = Number(bestSample.data.playbackRate || 1);
+          state.lastSnapReceivedAtMs = performance.now();
+        }
+      }
+    } catch {} finally {
+      clockCalibInFlight = false;
+    }
+  }
+
+  // Idle auto-hide OSC + cursor
   let idleTimer = null;
-  function revealOsc() {
+  let lastMouseX = -1;
+  let lastMouseY = -1;
+  function revealOsc(ev) {
+    if (ev && ev.type === "mousemove") {
+      if (ev.clientX === lastMouseX && ev.clientY === lastMouseY) return;
+      lastMouseX = ev.clientX;
+      lastMouseY = ev.clientY;
+    }
     stage.classList.remove("idle");
     if (idleTimer) clearTimeout(idleTimer);
     if (!video.paused && !state.activeMenu && !state.seeking && !state.syncModeActive) {
@@ -995,11 +1113,12 @@
         if (!video.paused && !state.activeMenu && !state.seeking && !state.syncModeActive) {
           stage.classList.add("idle");
         }
-      }, 3200);
+      }, 2600);
     }
   }
   stage.addEventListener("mousemove", revealOsc);
   stage.addEventListener("mousedown", revealOsc);
+  video.addEventListener("playing", () => revealOsc());
   stage.addEventListener("touchstart", () => {
     state.lastTouchAt = Date.now();
     if (stage.classList.contains("idle")) state.wasIdleBeforeTap = true;
@@ -1015,6 +1134,7 @@
   let roomEs = null;
   let syncIntervalId = null;
   let sseWatchIntervalId = null;
+  let clockCalibIntervalId = null;
 
   function teardownPlayerConnections() {
     state.sessionEnded = true;
@@ -1030,6 +1150,7 @@
     }
     if (syncIntervalId) { clearInterval(syncIntervalId); syncIntervalId = null; }
     if (sseWatchIntervalId) { clearInterval(sseWatchIntervalId); sseWatchIntervalId = null; }
+    try { if (clockCalibIntervalId) { clearInterval(clockCalibIntervalId); clockCalibIntervalId = null; } } catch {}
     try { if (netHudTimer) { clearInterval(netHudTimer); netHudTimer = null; } } catch {}
     try { if (waitingTimer) { clearTimeout(waitingTimer); waitingTimer = null; } } catch {}
     try { if (stallRecoveryTimer) { clearInterval(stallRecoveryTimer); stallRecoveryTimer = null; } } catch {}
@@ -1062,6 +1183,9 @@
       state.p2pCacheBytes = 0;
     }
     clearFreezeFrame();
+    if (typeof destroyYouTubeSyncPlayer === "function") {
+      try { destroyYouTubeSyncPlayer(); } catch {}
+    }
     if (state.hls) {
       try { state.hls.stopLoad(); } catch {}
       try { state.hls.destroy(); } catch {}
@@ -1130,6 +1254,22 @@
   }
   topBackBtn.onclick = e => {
     e.stopPropagation();
+    const isYtSession = Boolean(
+      state.snapshot &&
+      state.snapshot.media &&
+      (state.snapshot.media.isYoutubeSync || state.snapshot.media.youtubeVideoId)
+    );
+    if (isYtSession && state.isHost) {
+      teardownPlayerConnections();
+      if (isPopoutWindow && popoutBridge && typeof popoutBridge.backToYouTube === "function") {
+        try { popoutBridge.backToYouTube(); } catch {}
+        return;
+      }
+      if (BOOT.embed) {
+        try { window.parent?.postMessage({ type: "CINEMACORD_PLAYER_CMD", cmd: "backToYouTube" }, "*"); } catch {}
+        return;
+      }
+    }
     if (isPopoutWindow && popoutBridge && typeof popoutBridge.dock === "function") {
       try { popoutBridge.dock(); } catch {}
       return;
@@ -1140,6 +1280,10 @@
   function renderViewersFloat() {
     if (!viewersFloat) return;
     viewersFloat.innerHTML = "";
+    const allowAll = Boolean(state.snapshot && state.snapshot.allowAllControl);
+    const privIds = Array.isArray(state.snapshot && state.snapshot.privilegedViewerIds)
+      ? state.snapshot.privilegedViewerIds
+      : [];
     const list = (Array.isArray(state.viewerList) && state.viewerList.length > 0)
       ? state.viewerList
       : [{ viewerId: state.viewerId, name: state.viewerName, avatar: state.viewerAvatar, isHost: state.isHost }];
@@ -1157,6 +1301,73 @@
         tag.className = "viewer-float-tag";
         tag.textContent = L().host;
         row.appendChild(tag);
+        if (v.syncState === "buffering") {
+          const sb = document.createElement("span");
+          sb.className = "viewer-sync-pill warn";
+          sb.textContent = L().syncBadgeBuf;
+          row.appendChild(sb);
+        }
+      } else if (v && v.viewerId) {
+        const hasDrift = typeof v.driftMs === "number" && Number.isFinite(v.driftMs);
+        if (v.syncState === "buffering" || hasDrift) {
+          const sb = document.createElement("span");
+          if (v.syncState === "buffering") {
+            sb.className = "viewer-sync-pill warn";
+            sb.textContent = L().syncBadgeBuf;
+          } else if (v.syncState === "paused") {
+            sb.className = "viewer-sync-pill ok";
+            sb.textContent = L().syncBadgePaused;
+          } else {
+            const ms = Math.round(v.driftMs);
+            const absMs = Math.abs(ms);
+            if (absMs <= 250) {
+              sb.className = "viewer-sync-pill ok";
+              sb.textContent = L().syncBadgeOk;
+            } else {
+              const secTxt = (ms >= 0 ? "+" : "-") + (absMs / 1000).toFixed(1) + "s";
+              sb.className = "viewer-sync-pill " + (absMs <= 950 ? "warn" : "lag");
+              sb.textContent = secTxt;
+            }
+            sb.title = L().syncTooltip(ms, typeof v.rttMs === "number" ? v.rttMs : null);
+          }
+          row.appendChild(sb);
+        }
+        const hasIndiv = privIds.includes(v.viewerId);
+        const hasCtrl = allowAll || hasIndiv || Boolean(v.canControl);
+        if (state.isHost) {
+          const permBtn = document.createElement("button");
+          permBtn.type = "button";
+          permBtn.className = "viewer-perm-btn" + (hasCtrl ? " granted" : "");
+          permBtn.textContent = hasIndiv ? "Con control" : (allowAll ? "Todos" : "Sin control");
+          permBtn.title = hasIndiv
+            ? "Quitar permiso de control a este usuario"
+            : "Dar permiso de control a este usuario";
+          permBtn.onclick = async ev => {
+            ev.stopPropagation();
+            const nextAllow = !hasIndiv;
+            if (state.snapshot) {
+              const cur = Array.isArray(state.snapshot.privilegedViewerIds) ? state.snapshot.privilegedViewerIds.slice() : [];
+              const idx = cur.indexOf(v.viewerId);
+              if (nextAllow && idx === -1) cur.push(v.viewerId);
+              if (!nextAllow && idx !== -1) cur.splice(idx, 1);
+              state.snapshot.privilegedViewerIds = cur;
+              renderViewersFloat();
+            }
+            await sendRoomAction("set_viewer_control", { targetViewerId: v.viewerId, allowControl: nextAllow });
+            showOsd(
+              nextAllow
+                ? ("Control concedido a " + String(v.name || L().guest))
+                : ("Control retirado a " + String(v.name || L().guest)),
+              1500
+            );
+          };
+          row.appendChild(permBtn);
+        } else if (hasCtrl) {
+          const tag = document.createElement("span");
+          tag.className = "viewer-float-tag viewer-ctrl-tag";
+          tag.textContent = "Control";
+          row.appendChild(tag);
+        }
       }
 
       if (v && v.avatar && String(v.avatar).startsWith("https://cdn.discordapp.com/")) {
@@ -1245,12 +1456,6 @@
     });
     viewersFloat.addEventListener("mouseleave", () => hideViewersFloatDelayed());
   }
-  if (BOOT.embed && popoutBtn) {
-    popoutBtn.onclick = e => {
-      e.stopPropagation();
-      try { window.parent?.postMessage({ type: "CINEMACORD_PLAYER_CMD", cmd: "popoutPip" }, "*"); } catch {}
-    };
-  }
   if (BOOT.embed && returnCallBtn) {
     returnCallBtn.onclick = e => {
       e.stopPropagation();
@@ -1264,14 +1469,41 @@
       closeOrExitPlayer();
     };
   }
-  if (state.isHost) {
+  let lockToggleBusy = false;
+  if (lockCtrlBtn) {
     lockCtrlBtn.style.display = "inline-flex";
-    lockCtrlBtn.onclick = async e => {
-      e.stopPropagation();
-      const next = !(state.snapshot && state.snapshot.allowAllControl);
-      await sendRoomAction("toggle_control", { allowAllControl: next });
-      showOsd(next ? L().osdAllCanControl : L().osdOnlyYouControl, 1500);
-    };
+    lockCtrlBtn.addEventListener("pointerdown", e => { e.stopPropagation(); }, true);
+    if (state.isHost) {
+      lockCtrlBtn.onclick = async e => {
+        e.stopPropagation();
+        e.preventDefault();
+        if (lockToggleBusy) return;
+        lockToggleBusy = true;
+        try {
+          const next = !(state.snapshot && state.snapshot.allowAllControl);
+          if (state.snapshot) state.snapshot.allowAllControl = next;
+          updateHostLockUI(false);
+          if (viewersFloat && viewersFloat.classList.contains("open")) renderViewersFloat();
+          showOsd(next ? L().osdAllCanControl : L().osdOnlyYouControl, 1500);
+          await sendRoomAction("toggle_control", { allowAllControl: next });
+        } finally {
+          lockToggleBusy = false;
+        }
+      };
+    } else {
+      lockCtrlBtn.classList.add("viewer-lock-badge");
+      lockCtrlBtn.onclick = e => {
+        e.stopPropagation();
+        const ctrlOk = canControl();
+        const allowedAll = Boolean(state.snapshot && state.snapshot.allowAllControl);
+        showOsd(
+          ctrlOk
+            ? (allowedAll ? L().osdHostUnlocked : "Tienes permiso del host para controlar el vídeo")
+            : L().osdHostLocked,
+          1800
+        );
+      };
+    }
   }
 
   function updateHostLockUI(notifyGuest) {
@@ -1287,16 +1519,33 @@
     if (viewerCountText) {
       viewerCountText.textContent = String(Math.max(1, Number((state.snapshot && state.snapshot.viewers) || 1)));
     }
-    if (notifyGuest && !state.isHost && allowedAll !== state.lastAllowedAllCtrl) {
-      showOsd(allowedAll ? L().osdHostUnlocked : L().osdHostLocked, 2000);
+    if (notifyGuest && !state.isHost && state.lastCanControl !== undefined && ctrlOk !== state.lastCanControl) {
+      showOsd(
+        ctrlOk
+          ? (allowedAll ? L().osdHostUnlocked : "El host te ha dado control del vídeo")
+          : L().osdHostLocked,
+        2000
+      );
     }
     state.lastAllowedAllCtrl = allowedAll;
+    state.lastCanControl = ctrlOk;
 
-    if (state.isHost) {
-      lockCtrlBtn.innerHTML = allowedAll
-        ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
-        : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
-      lockCtrlBtn.title = allowedAll ? L().lockAllTitle : L().lockHostOnlyTitle;
+    if (lockCtrlBtn) {
+      const showUnlocked = state.isHost ? allowedAll : ctrlOk;
+      lockCtrlBtn.classList.toggle("unlocked", showUnlocked);
+      const lockSvg = showUnlocked
+        ? '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#86efac" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
+        : '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+      if (state.isHost) {
+        lockCtrlBtn.innerHTML = lockSvg;
+        lockCtrlBtn.title = allowedAll ? L().lockAllTitle : L().lockHostOnlyTitle;
+      } else {
+        const lbl = ctrlOk ? (allowedAll ? "Desbloqueado" : "Con control") : "Bloqueado";
+        lockCtrlBtn.innerHTML = lockSvg + '<span class="viewer-lock-text">' + lbl + '</span>';
+        lockCtrlBtn.title = ctrlOk
+          ? (allowedAll ? L().osdHostUnlocked : "Tienes permiso del host para controlar el vídeo")
+          : L().osdHostLocked;
+      }
     }
   }
 
@@ -1532,7 +1781,7 @@
       const fetchOpts = {
         method: "POST",
         headers,
-        body: JSON.stringify(Object.assign({ action }, payload || {}))
+        body: JSON.stringify(Object.assign({ action, viewerId: state.viewerId }, payload || {}))
       };
       if (opts && opts.signal) fetchOpts.signal = opts.signal;
       const resp = await fetch("/api/room/" + encodeURIComponent(token) + "/action", fetchOpts);
@@ -3250,7 +3499,8 @@
 
   video.addEventListener("enterpictureinpicture", () => {
     pipBtn.classList.add("accent");
-    if (!BOOT.embed) {
+    const isCoarseMobile = Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+    if (!BOOT.embed && !isCoarseMobile) {
       osPipStage?.classList.add("os-pip-active");
     }
   });
@@ -3296,16 +3546,31 @@
       return;
     }
     try {
+      video.disablePictureInPicture = false;
+      if ("mediaSession" in navigator && typeof MediaMetadata === "function") {
+        const media = (state.snapshot && state.snapshot.media) || {};
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: media.title || document.title || "CinemaCord",
+          artist: media.subtitle || "CinemaCord",
+          artwork: media.poster ? [{ src: media.poster, sizes: "512x512", type: "image/jpeg" }] : []
+        });
+      }
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
-      } else {
+      } else if (document.pictureInPictureEnabled && video.requestPictureInPicture) {
         state.exitedFsToPip = true;
-        if (video.requestPictureInPicture) await video.requestPictureInPicture();
+        await video.requestPictureInPicture();
         if (getFsElement()) {
           try { await document.exitFullscreen?.(); } catch {}
         }
+      } else if (typeof video.webkitSetPresentationMode === "function") {
+        video.webkitSetPresentationMode("picture-in-picture");
+      } else {
+        showOsd(L().osdAutoPipBlocked, 2200);
       }
-    } catch {}
+    } catch {
+      showOsd(L().osdAutoPipBlocked, 2200);
+    }
   };
   fsBtn.onclick = e => {
     e.stopPropagation();
@@ -3712,6 +3977,21 @@
         label: L().moreDownload,
         badge: L().moreZeroImpact,
         onClick: () => openDownloadWarningModal(media.magnetUri)
+      });
+    } else if (state.snapshot && state.snapshot.token && !media.isYoutubeSync) {
+      const dlUrl = "/api/room/" + encodeURIComponent(state.snapshot.token) + "/download";
+      items.push({
+        label: L().moreDownloadDirect,
+        badge: L().moreDirectBadge,
+        onClick: () => {
+          const a = document.createElement("a");
+          a.href = dlUrl;
+          a.download = "";
+          a.rel = "noopener noreferrer";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
       });
     }
 
@@ -4712,7 +4992,243 @@
     }
   });
 
+  // ============================================================================
+  // YouTube IFrame Synchronized Player + SponsorBlock (Zero-Restreaming Mode)
+  // ============================================================================
+  let ytApiLoading = false;
+  let ytSyncPlayer = null;
+  let ytSyncVideoId = "";
+  let ytSyncReady = false;
+  let ytSyncTickTimer = null;
+  let ytSponsorSegments = [];
+  let ytLastHostSentSec = -1;
+  let ytSuppressLocalEventsUntil = 0;
+  let ytLastAppliedRev = 0;
+  let ytLastAutoSeekAtMs = 0;
+
+  function destroyYouTubeSyncPlayer() {
+    if (ytSyncTickTimer) { clearInterval(ytSyncTickTimer); ytSyncTickTimer = null; }
+    if (ytSyncPlayer) {
+      try { ytSyncPlayer.destroy(); } catch {}
+      ytSyncPlayer = null;
+    }
+    ytSyncVideoId = "";
+    ytSyncReady = false;
+    ytSponsorSegments = [];
+    document.getElementById("ytSyncWrap")?.remove();
+    stage.classList.remove("yt-sync-mode");
+  }
+
+  function loadYouTubeIframeApi(cb) {
+    if (window.YT && typeof window.YT.Player === "function") {
+      cb();
+      return;
+    }
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      try { if (typeof prev === "function") prev(); } catch {}
+      cb();
+    };
+    if (!ytApiLoading) {
+      ytApiLoading = true;
+      const sc = document.createElement("script");
+      sc.src = "https://www.youtube.com/iframe_api";
+      sc.async = true;
+      document.head.appendChild(sc);
+    }
+  }
+
+  async function fetchSponsorBlockSegments(videoId) {
+    ytSponsorSegments = [];
+    try {
+      const r = await fetch(
+        "https://sponsor.ajay.app/api/skipSegments?videoID=" + encodeURIComponent(videoId) +
+        "&categories=%5B%22sponsor%22%2C%22selfpromo%22%5D",
+        { cache: "no-store" }
+      );
+      if (!r.ok) return;
+      const arr = await r.json();
+      if (Array.isArray(arr)) {
+        ytSponsorSegments = arr
+          .map(s => (Array.isArray(s.segment) && s.segment.length === 2 ? [Number(s.segment[0]), Number(s.segment[1])] : null))
+          .filter(Boolean);
+      }
+    } catch {}
+  }
+
+  function syncYouTubeToSnapshot(snap, forceJump) {
+    if (!ytSyncPlayer || !ytSyncReady || !snap || !snap.media || !snap.media.isYoutubeSync) return;
+    const snapRev = Number(snap.revision || 0);
+    const revChanged = snapRev > 0 && snapRev !== ytLastAppliedRev;
+    if (!forceJump && !revChanged && state.isHost) return;
+    if (!forceJump && Date.now() < ytSuppressLocalEventsUntil) return;
+    ytLastAppliedRev = snapRev;
+    try {
+      const target = liveExpectedTime(snap);
+      const cur = Number(ytSyncPlayer.getCurrentTime?.() || 0);
+      const pState = ytSyncPlayer.getPlayerState?.();
+      const targetPaused = Boolean(snap.paused);
+      const baseRate = Number(snap.playbackRate || 1);
+      const signedDiff = target - cur;
+      const drift = Math.abs(signedDiff);
+      state.lastLocalDriftMs = Math.round((cur - target) * 1000);
+
+      if (targetPaused && pState === 1) {
+        ytSuppressLocalEventsUntil = Date.now() + 900;
+        ytSyncPlayer.pauseVideo?.();
+      } else if (!targetPaused && pState !== 1 && pState !== 3) {
+        ytSuppressLocalEventsUntil = Date.now() + 900;
+        ytSyncPlayer.playVideo?.();
+      }
+
+      const now = Date.now();
+      const canSeekNow = forceJump || revChanged || (now - ytLastAutoSeekAtMs >= 2600);
+
+      if ((forceJump && drift > 0.35) || (revChanged && drift > 0.45) || (drift > 1.25 && canSeekNow)) {
+        ytSuppressLocalEventsUntil = now + 1100;
+        ytLastAutoSeekAtMs = now;
+        if (Math.abs((ytSyncPlayer.getPlaybackRate?.() || 1) - baseRate) > 0.02) {
+          ytSyncPlayer.setPlaybackRate?.(baseRate);
+        }
+        const compensated = Math.max(0, target + (targetPaused ? 0 : 0.16));
+        ytSyncPlayer.seekTo?.(compensated, true);
+        ytLastHostSentSec = compensated;
+      } else if (!targetPaused && pState === 1 && drift > 0.22 && drift <= 1.25) {
+        const step = drift > 0.60 ? 0.10 : 0.05;
+        const desiredRate = Math.max(0.5, Math.min(2, Math.round((baseRate + (signedDiff > 0 ? step : -step)) * 20) / 20));
+        if (Math.abs((ytSyncPlayer.getPlaybackRate?.() || 1) - desiredRate) > 0.01) {
+          ytSyncPlayer.setPlaybackRate?.(desiredRate);
+        }
+        // If YouTube quantized the fractional rate back to baseRate, fall back to a crisp compensated seek
+        const appliedRate = Number(ytSyncPlayer.getPlaybackRate?.() || baseRate);
+        if (Math.abs(appliedRate - baseRate) < 0.02 && drift > 0.55 && canSeekNow) {
+          ytSuppressLocalEventsUntil = now + 1100;
+          ytLastAutoSeekAtMs = now;
+          const compensated = Math.max(0, target + 0.16);
+          ytSyncPlayer.seekTo?.(compensated, true);
+          ytLastHostSentSec = compensated;
+        }
+      } else if (Math.abs((ytSyncPlayer.getPlaybackRate?.() || 1) - baseRate) > 0.02) {
+        ytSyncPlayer.setPlaybackRate?.(baseRate);
+      }
+    } catch {}
+  }
+
+  function mountYouTubeSyncForSnapshot(snap) {
+    const vid = snap && snap.media && snap.media.youtubeVideoId;
+    if (!vid) return;
+    stage.classList.add("yt-sync-mode");
+    clearWaitingCard(true);
+    try { if (!video.paused) video.pause(); } catch {}
+
+    movieTitle.textContent = (snap.media && snap.media.title ? snap.media.title : "YouTube")
+      + (snap.media && snap.media.subtitle ? (" - " + snap.media.subtitle) : "");
+    if (topBackBtn) {
+      topBackBtn.title = state.isHost ? L().topBackYouTubeTitle : L().topBackTitle;
+    }
+    updateHostLockUI();
+    emitPresenceUpdate(true);
+
+    // Do NOT destroy an active or in-flight mount for the same video when SSE snapshots arrive
+    if (ytSyncVideoId === vid && (ytSyncPlayer || document.getElementById("ytSyncWrap"))) {
+      if (ytSyncPlayer && ytSyncReady) syncYouTubeToSnapshot(snap, false);
+      return;
+    }
+
+    destroyYouTubeSyncPlayer();
+    stage.classList.add("yt-sync-mode");
+    ytSyncVideoId = vid;
+    void fetchSponsorBlockSegments(vid);
+
+    const wrap = document.createElement("div");
+    wrap.id = "ytSyncWrap";
+    wrap.className = "yt-sync-wrap";
+
+    // Create the YouTube embed iframe directly so video renders immediately even while iframe_api loads
+    const frame = document.createElement("iframe");
+    frame.id = "ytSyncFrame";
+    frame.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen; accelerometer; gyroscope; clipboard-write";
+    frame.allowFullscreen = true;
+    frame.referrerPolicy = "strict-origin-when-cross-origin";
+    const startSec = Math.max(0, Math.floor(liveExpectedTime(snap)));
+    frame.src = "https://www.youtube.com/embed/" + encodeURIComponent(vid)
+      + "?enablejsapi=1&rel=0&modestbranding=1&playsinline=1"
+      + "&autoplay=" + (snap.paused ? "0" : "1")
+      + (startSec > 1 ? ("&start=" + startSec) : "")
+      + "&origin=" + encodeURIComponent(location.origin);
+    wrap.appendChild(frame);
+    stage.insertBefore(wrap, stage.firstChild);
+
+    loadYouTubeIframeApi(() => {
+      if (ytSyncVideoId !== vid || !document.getElementById("ytSyncFrame")) return;
+      if (ytSyncPlayer) return;
+      ytSyncPlayer = new window.YT.Player("ytSyncFrame", {
+        events: {
+          onReady: () => {
+            ytSyncReady = true;
+            syncYouTubeToSnapshot(state.snapshot || snap, true);
+          },
+          onStateChange: ev => {
+            if (!ytSyncPlayer || !ytSyncReady) return;
+            if (Date.now() < ytSuppressLocalEventsUntil) return;
+            const cur = Number(ytSyncPlayer.getCurrentTime?.() || 0);
+            if (canControl()) {
+              if (ev.data === 1) {
+                ytLastHostSentSec = cur;
+                ytSuppressLocalEventsUntil = Date.now() + 2000;
+                void sendRoomAction("play", { timeSec: cur });
+              } else if (ev.data === 2) {
+                ytLastHostSentSec = cur;
+                ytSuppressLocalEventsUntil = Date.now() + 2000;
+                void sendRoomAction("pause", { timeSec: cur });
+              }
+            } else if (ev.data === 1 || ev.data === 2) {
+              syncYouTubeToSnapshot(state.snapshot, true);
+              showOsd(L().osdHostLocked, 1400);
+            }
+          }
+        }
+      });
+
+      if (ytSyncTickTimer) clearInterval(ytSyncTickTimer);
+      ytSyncTickTimer = setInterval(() => {
+        if (!ytSyncPlayer || !ytSyncReady || !state.snapshot || !state.snapshot.media || !state.snapshot.media.isYoutubeSync) return;
+        try {
+          const cur = Number(ytSyncPlayer.getCurrentTime?.() || 0);
+          const pState = ytSyncPlayer.getPlayerState?.();
+          // SponsorBlock auto-skip
+          if (pState === 1 && ytSponsorSegments.length > 0) {
+            for (const [start, end] of ytSponsorSegments) {
+              if (cur >= start && cur < end - 0.5) {
+                ytSuppressLocalEventsUntil = Date.now() + 1200;
+                ytSyncPlayer.seekTo?.(end, true);
+                if (canControl()) void sendRoomAction("seek", { timeSec: end });
+                showOsd("SponsorBlock", 1200);
+                break;
+              }
+            }
+          }
+          if (canControl()) {
+            if ((pState === 1 || pState === 2) && ytLastHostSentSec >= 0 && Math.abs(cur - ytLastHostSentSec) > 1.8 && Date.now() >= ytSuppressLocalEventsUntil) {
+              ytSuppressLocalEventsUntil = Date.now() + 1800;
+              void sendRoomAction("seek", { timeSec: cur });
+            }
+            ytLastHostSentSec = cur;
+          } else {
+            syncYouTubeToSnapshot(state.snapshot, false);
+          }
+        } catch {}
+      }, 1000);
+    });
+  }
+
   function loadHlsForSnapshot(snap, forceReload) {
+    if (snap && snap.media && snap.media.isYoutubeSync && snap.media.youtubeVideoId) {
+      mountYouTubeSyncForSnapshot(snap);
+      return;
+    }
+    if (ytSyncPlayer) destroyYouTubeSyncPlayer();
+
     if (!snap || !snap.hls || !snap.hls.ready) {
       showWaitingOverlay((snap && snap.hls && snap.hls.error) || "Preparando flujo de vídeo...", 14);
       return;
@@ -4963,6 +5479,10 @@
   function syncVideoToSnapshot(forceJump) {
     if (state.sessionEnded) return;
     const snap = state.snapshot;
+    if (snap && snap.media && snap.media.isYoutubeSync && snap.media.youtubeVideoId) {
+      syncYouTubeToSnapshot(snap, forceJump);
+      return;
+    }
     if (!snap || !snap.hls || !snap.hls.ready) return;
 
     const nowMs = Date.now();
@@ -5020,13 +5540,14 @@
     const cur = currentAbsTime();
     const signedDiff = expected - cur;
     const drift = Math.abs(signedDiff);
+    state.lastLocalDriftMs = Math.round((cur - expected) * 1000);
     const localTarget = Math.max(0, expected - getStartOffset());
     const sinceEpochMs = Date.now() - state.epochLoadedAtMs;
-    const isInitialSettle = sinceEpochMs < 4500 && localTarget < 5.0 && !forceJump;
+    const isInitialSettle = sinceEpochMs < 4000 && localTarget < 5.0 && !forceJump;
     const skipHostForwardEdgeJump = Boolean(state.isHost && !forceJump && signedDiff > 0 && getBufferedAheadAt(localTarget) < 1.5);
 
-    if (!isInitialSettle && !skipHostForwardEdgeJump && ((forceJump && drift > 1.2) || drift > 2.8)) {
-      if (Math.abs((video.playbackRate || 1) - baseRate) > 0.02) video.playbackRate = baseRate;
+    if (!isInitialSettle && !skipHostForwardEdgeJump && ((forceJump && drift > 0.35) || drift > 1.85)) {
+      if (Math.abs((video.playbackRate || 1) - baseRate) > 0.01) video.playbackRate = baseRate;
       if (state.hls && !state.directPlayUrl) {
         try {
           if (Number.isFinite(video.duration) && localTarget <= Math.max(0, video.duration - 0.4)) {
@@ -5047,15 +5568,18 @@
       } else if (Number.isFinite(video.duration) && localTarget <= Math.max(0, video.duration + 0.5)) {
         try { video.currentTime = localTarget; } catch {}
       }
-    } else if (!snap.paused && !video.paused && drift > 0.65 && drift <= 2.8) {
-      // Smooth rate micro-nudge aligns tablet/browser without stalling or rebuffering
-      const nudge = signedDiff > 0 ? Math.min(2, baseRate * 1.07) : Math.max(0.5, baseRate * 0.93);
-      if (Math.abs((video.playbackRate || 1) - nudge) > 0.01) video.playbackRate = nudge;
-    } else if (Math.abs((video.playbackRate || 1) - baseRate) > 0.01) {
+    } else if (!snap.paused && !video.paused && drift > 0.08 && drift <= 1.85) {
+      // Proportional smooth PLL catch-up (preservesPitch enabled -> zero audio distortion, aligns to < 80ms)
+      const delta = Math.min(0.10, Math.max(0.025, drift * 0.085));
+      const nudge = signedDiff > 0
+        ? Math.min(2, baseRate * (1 + delta))
+        : Math.max(0.5, baseRate * (1 - delta));
+      if (Math.abs((video.playbackRate || 1) - nudge) > 0.005) video.playbackRate = nudge;
+    } else if (Math.abs((video.playbackRate || 1) - baseRate) > 0.005) {
       video.playbackRate = baseRate;
     }
 
-    if (forceJump && drift <= 1.2 && video.readyState >= 2 && !isBarrierLocked() && !state.rebuffering) {
+    if (forceJump && drift <= 0.45 && video.readyState >= 2 && !isBarrierLocked() && !state.rebuffering) {
       clearWaitingCard(false);
     }
 
@@ -5295,12 +5819,16 @@
         if (state.isHost || isBarrierLocked()) return;
         const d = JSON.parse(ev.data);
         if (!d) return;
-        if (typeof d.epoch === "number" && d.epoch !== state.epochLoaded) {
+        const isYtMode = Boolean(state.snapshot && state.snapshot.media && state.snapshot.media.isYoutubeSync);
+        if (!isYtMode && typeof d.epoch === "number" && d.epoch !== state.epochLoaded) {
           void syncStateFromServer(true);
           return;
         }
         if (!state.snapshot) return;
         state.snapshot.expectedTimeSec = Number(d.expectedTimeSec || 0);
+        if (typeof d.serverNowMs === "number" && d.serverNowMs > 0) {
+          state.snapshot.serverNowMs = d.serverNowMs;
+        }
         state.snapshot.paused = Boolean(d.paused);
         state.snapshot.playbackRate = Number(d.playbackRate || 1);
         state.lastSnapReceivedAtMs = performance.now();
@@ -5416,14 +5944,19 @@
     });
 
     const sendHostTick = force => {
-      if (!state.isHost || state.epochLoaded <= 0 || state.pendingSeekTarget !== null || state.seeking) return;
-      if (waitingCard && waitingCard.style.display === "flex") return;
+      const isYtMode = Boolean(state.snapshot && state.snapshot.media && state.snapshot.media.isYoutubeSync);
+      if (!state.isHost || state.pendingSeekTarget !== null || state.seeking) return;
+      if (!isYtMode && state.epochLoaded <= 0) return;
+      if (isYtMode && (!ytSyncPlayer || !ytSyncReady)) return;
+      if (!isYtMode && waitingCard && waitingCard.style.display === "flex") return;
       const now = Date.now();
-      if (!force && now - state.lastHostTickSentAtMs < 4500) return;
+      if (!force && now - state.lastHostTickSentAtMs < 2400) return;
       state.lastHostTickSentAtMs = now;
-      state.lastHostTickEpoch = state.epochLoaded;
+      if (!isYtMode) state.lastHostTickEpoch = state.epochLoaded;
       const curTok = state.snapshot && state.snapshot.token;
       if (!curTok) return;
+      const posSec = getActivePlaybackTimeSec();
+      const isPausedNow = getActivePlaybackPaused();
       const headers = { "Content-Type": "application/json" };
       if (state.hostSecret) headers["X-Host-Secret"] = state.hostSecret;
       void fetch("/api/room/" + encodeURIComponent(curTok) + "/action", {
@@ -5431,35 +5964,91 @@
         headers,
         body: JSON.stringify({
           action: "host_tick",
-          timeSec: currentAbsTime(),
-          paused: Boolean(video.paused),
-          epoch: state.epochLoaded,
+          timeSec: posSec,
+          paused: isPausedNow,
+          epoch: isYtMode ? 0 : state.epochLoaded,
+          viewerId: state.viewerId,
           hostSecret: state.hostSecret
         })
       }).catch(() => {});
     };
 
+    const reportViewerSync = force => {
+      if (state.isHost || state.sessionEnded || !state.snapshot) return;
+      const isYtMode = Boolean(state.snapshot.media && state.snapshot.media.isYoutubeSync);
+      if (!isYtMode && (!state.snapshot.hls || !state.snapshot.hls.ready)) return;
+      if (isYtMode && (!ytSyncPlayer || !ytSyncReady)) return;
+      const now = Date.now();
+      if (!force && now - state.lastViewerSyncSentAtMs < 2400) return;
+      state.lastViewerSyncSentAtMs = now;
+      const curTok = state.snapshot.token;
+      if (!curTok) return;
+      const posSec = getActivePlaybackTimeSec();
+      const expectedSec = liveExpectedTime(state.snapshot);
+      const localDriftMs = Math.round((posSec - expectedSec) * 1000);
+      state.lastLocalDriftMs = localDriftMs;
+      const syncState = getActiveSyncStateLabel(localDriftMs);
+      const t0 = performance.now();
+      const wall0 = Date.now();
+      void fetch("/api/room/" + encodeURIComponent(curTok) + "/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "viewer_sync",
+          viewerId: state.viewerId,
+          timeSec: posSec,
+          rttMs: typeof state.netRttMs === "number" ? Math.round(state.netRttMs) : undefined,
+          syncState
+        })
+      })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => {
+          if (!d || typeof d.serverNowMs !== "number") return;
+          const rtt = Math.max(1, performance.now() - t0);
+          state.netRttMs = Math.round(rtt);
+          if (rtt <= state.serverClockBestRttMs * 1.35 || state.serverClockOffsetMs === null) {
+            state.serverClockBestRttMs = Math.min(state.serverClockBestRttMs, rtt);
+            const est = d.serverNowMs - (wall0 + rtt / 2);
+            state.serverClockOffsetMs = state.serverClockOffsetMs === null
+              ? est
+              : (state.serverClockOffsetMs * 0.75 + est * 0.25);
+          }
+        })
+        .catch(() => {});
+    };
+
+    // Initial NTP-style clock calibration (3 quick probes -> ~15ms accuracy) + periodic refresh
+    void calibrateServerClock(3);
+    clockCalibIntervalId = setInterval(() => {
+      if (!state.sessionEnded) void calibrateServerClock(2);
+    }, 45000);
+
     video.addEventListener("playing", () => {
       emitPresenceUpdate(true);
       if (state.isHost && state.snapshot && !state.snapshot.paused && state.lastHostTickEpoch !== state.epochLoaded) {
         void sendHostTick(true);
+      } else if (!state.isHost) {
+        reportViewerSync(true);
       }
     });
     video.addEventListener("pause", () => { emitPresenceUpdate(true); });
-    video.addEventListener("seeked", () => { emitPresenceUpdate(true); });
+    video.addEventListener("seeked", () => { emitPresenceUpdate(true); if (!state.isHost) reportViewerSync(true); });
     video.addEventListener("loadedmetadata", () => { emitPresenceUpdate(true); });
 
-    // Periodic drift alignment + Host authoritative tick (only poll /state when SSE is disconnected)
+    // Tight 600ms PLL drift alignment + throttled 2.5s host tick & viewer telemetry (works for HLS, direct & YouTube)
     syncIntervalId = setInterval(() => {
-      if (state.sessionEnded || !state.snapshot || !state.snapshot.hls || !state.snapshot.hls.ready) return;
+      if (state.sessionEnded || !state.snapshot) return;
+      const isYtMode = Boolean(state.snapshot.media && state.snapshot.media.isYoutubeSync);
+      if (!isYtMode && (!state.snapshot.hls || !state.snapshot.hls.ready)) return;
       updateStreamHealthUI(null);
       emitPresenceUpdate(false);
       if (state.isHost) {
-        if (!video.paused) sendHostTick(false);
+        if (!getActivePlaybackPaused()) sendHostTick(false);
       } else {
         syncVideoToSnapshot(false);
+        reportViewerSync(false);
       }
-    }, 2500);
+    }, 600);
     sseWatchIntervalId = setInterval(() => {
       if (state.sessionEnded) return;
       if (!roomEs || roomEs.readyState !== 1 || (Date.now() - state.lastSseEventAtMs > 10000)) {
