@@ -1,7 +1,7 @@
 # Plan Técnico Maestro: ScreenShare P2P de Bajo Consumo y Alta Calidad (Windows → macOS → Linux)
 
 > Documento autocontenido para ejecutar en un nuevo chat sobre la base de **CinemaCord** (`d:\PROJECTS\SavinCord\CinemaCord`).
-> Objetivo: superar a Discord en **consumo de CPU/RAM**, **calidad de imagen** (1080p60 / 1440p60 / 4K60, hasta 25 Mbps, texto nítido o gaming fluido), **audio sin degradación** y **estabilidad** (reconexión automática, sin microcortes ni congelaciones), priorizando **Windows** como plataforma principal de desarrollo y pruebas, pero con arquitectura limpia desde el día 1 para **macOS** y **Linux**.
+> Objetivo: superar a Discord en **consumo de CPU/RAM**, **calidad de imagen** (1080p60 / 1440p60 / 4K60, hasta 25 Mbps, texto nítido o gaming fluido), **audio sin degradación** y **estabilidad** (reconexión automática, sin microcortes ni congelaciones), **funcionando en cualquier hardware** (NVIDIA, AMD, Intel integradas/Arc, Apple Silicon/Intel, GPUs antiguas, portátiles sin GPU dedicada, ARM64 y máquinas virtuales/software), priorizando **Windows** como plataforma principal de desarrollo y pruebas con arquitectura limpia desde el día 1 para **macOS** y **Linux**.
 
 ---
 
@@ -153,6 +153,35 @@ pub trait EncoderBackend: Send {
 - **Indicador de cursor:** opción activable/desactivable (`IsCursorCaptureEnabled` en WGC).
 - **Señalización y privacidad:** servidores STUN públicos gratuitos por defecto (Google/Cloudflare); **TURN configurable en Ajustes** para NAT simétrico estricto o si el usuario quiere ocultar su IP.
 
+### 3.6 Compatibilidad universal de hardware (Cero suposiciones de GPU/CPU)
+
+Ninguna función crítica puede depender de una marca o generación concreta. El motor debe **detectar, probar en vivo (*probe*) y degradar con elegancia** en cada capa:
+
+1. **Cadena de fallback de captura (Windows):**
+   `Windows.Graphics.Capture (WGC, D3D11)` → `DXGI Desktop Duplication` (GPUs antiguas / Windows 10 pre-1903 / fullscreen exclusivo) → `GDI BitBlt` (último recurso para VMs, Escritorio Remoto o sin aceleración D3D11).
+2. **Cadena de fallback de codificación (video encoder):**
+   Al iniciar, ejecutar un **probe real de 1 frame** (no basta con enumerar el MFT) y cachear los encoders que realmente funcionan en ese hardware y driver:
+   - **Windows:** `MFT AV1 HW` → `MFT HEVC HW` → `MFT H.264 HW` (cubriendo **NVIDIA NVENC**, **AMD AMF/VCE**, **Intel QuickSync / Arc** y **Qualcomm/ARM64**) → **fallback software `OpenH264` / `libx264` ultrafast/zerolatency** (con auto-ajuste a 720p30/1080p30 si la CPU se satura).
+   - **macOS:** `VideoToolbox HEVC/H.264` (Apple Silicon M1–M4 e Intel) → fallback software `OpenH264`.
+   - **Linux:** `VA-API` (Intel/AMD Mesa) / `NVENC` (NVIDIA) / `V4L2 M2M` (ARM/Raspberry Pi) → fallback software `OpenH264` / `libx264`.
+3. **Sistemas con GPU híbrida (portátiles Optimus / AMD Switchable):**
+   - Detectar en qué adaptador DXGI (`IDXGIAdapter1`) está conectado el monitor que se comparte (`EnumOutputs`) y crear el `ID3D11Device` en **esa misma GPU** para evitar copias lentas por PCIe entre iGPU y dGPU (o pantalla negra en portátiles).
+4. **H.264 como mínimo común garantizado:**
+   - Todo dispositivo moderno o antiguo (Windows, macOS, Linux, navegador web, móvil Android/iOS) soporta **H.264 Constrained Baseline / Main** (`profile-level-id=42e01f`).
+   - Solo negociar `HEVC` o `AV1` si **todos** los espectadores activos confirman soporte HW (o desactivar esa regla manualmente); si entra alguien con hardware antiguo, bajar limpiamente a `H.264` sin cortar la sala.
+5. **Auto-ajuste por capacidad de CPU/GPU (sin congelar equipos modestos):**
+   - Monitorizar tiempo real de encode (`encode_ms` frente a `1000 / target_fps`). Si supera el `85%` del presupuesto de frame durante 3 s consecutivos, reducir automáticamente **fps (60→30) y/o resolución (1440p→1080p→720p)** antes de dropear frames o congelar el PC del host.
+   - Mantener siempre el uso de hilos de encoder acotado (`threads ≤ n_cores / 2`) cuando se use fallback software para no ahogar el juego ni Discord.
+6. **Audio universal sin fallos:**
+   - Windows 10 build ≥ 20348 / Win11 → `WASAPI per-process loopback` (excluye Discord / aísla app).
+   - Windows 10 antiguo / drivers raros → `WASAPI loopback` estándar.
+   - Sin dispositivo de salida activo / auricular desconectado → seguir enviando vídeo sin crashear y reenganchar audio automáticamente al reconectar el dispositivo (`IMMNotificationClient`).
+7. **Arquitecturas CPU:**
+   - Compilar y probar para `x86_64` (PCs estándar) y preparar `aarch64` (`aarch64-pc-windows-msvc`, `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`) para portátiles Windows ARM, Apple Silicon y Linux ARM.
+8. **HDR / Color / DPI heterogéneo:**
+   - Si el hardware no soporta shader de tonemapping D3D11 o está en fallback GDI/software, hacer conversión de color y escalado con SIMD ligero en CPU (`yuv`/SSE2/AVX2/NEON) o pedir al OS salida SDR.
+   - Soportar mezcla de monitores con distinto DPI (`100%`, `125%`, `150%`, `200%`), ultrawide (`21:9`, `32:9`) y vertical (`9:16`) manteniendo siempre la relación de aspecto real sin recortar ni deformar.
+
 ---
 
 ## 4. Plan de ejecución paso a paso (Windows primero)
@@ -206,6 +235,13 @@ pub trait EncoderBackend: Send {
 - [ ] **Monitor con HDR activo (si aplica):** colores correctos, sin imagen lavada ni sobreexpuesta.
 - [ ] **Simulación de red mala (`clumsy`):** 3%–5% packet loss, 60–120 ms latencia, comprobar ABR y recuperación de keyframe sin congelación larga.
 - [ ] **DM vs canal de voz:** en DM se abre automáticamente en PiP flotante (nunca sobre el avatar); en canal de voz ocupa mosaico nativo.
+- [ ] **Matriz multi-hardware (idealmente pruebas/emulación):**
+  - **NVIDIA / AMD / Intel iGPU** (comprobar que el *probe* elige el encoder HW correcto y no hay pantalla negra en portátiles con doble GPU).
+  - **Sin encoder HW / modo software forzado** (`--force-sw-encode` en CLI para testear): cae a `OpenH264`/`libx264` + 720p30/1080p30 fluido sin congelar el PC.
+  - **Fallback de captura GDI** (`--force-gdi`): funciona incluso en VMs / RDP.
+  - **Espectador con solo H.264:** al entrar en una sala AV1/HEVC, la negociación baja limpiamente a H.264 sin expulsarlo ni dejarlo en negro.
+  - **Desconexión/reconexión de auriculares:** el vídeo no se corta y el audio vuelve solo al reconectar.
+  - **Resoluciones no estándar:** monitor ultrawide (`21:9`), vertical (`9:16`) y DPI `125%/150%`.
 - [ ] **Cierre limpio:** cerrar ventana compartida, desconectarse de la llamada o cerrar Discord → 0 procesos sidecar vivos y 0 fugas de RAM/handles (`Process Explorer` / Task Manager).
 - [ ] **Soak test (60 min):** CPU, RAM, latencia y temperaturas estables sin *memory leak*.
 
@@ -227,6 +263,6 @@ pub trait EncoderBackend: Send {
 
 Copia y pega esto en un nuevo chat para arrancar con todo el contexto:
 
-> Lee `docs/PLAN_SCREENSHARE_P2P.md` y `docs/ROADMAP_SUPERCORD.md`. Vamos a implementar el plugin de compartir pantalla de bajo consumo y alta calidad/estabilidad empezando por **Windows** (arquitectura limpia multiplataforma para macOS y Linux).
+> Lee `docs/PLAN_SCREENSHARE_P2P.md` y `docs/ROADMAP_SUPERCORD.md`. Vamos a implementar el plugin de compartir pantalla de bajo consumo, alta calidad/estabilidad y **compatible con cualquier hardware** (NVIDIA, AMD, Intel integradas/Arc, portátiles con GPU híbrida, GPUs antiguas, VMs y fallback software automático) empezando por **Windows** (arquitectura limpia multiplataforma para macOS y Linux).
 >
-> Empieza por hacer un breve diseño de la estructura de carpetas y ejecutar la **Fase 1** (señalización + WebRTC HW v1 con perfiles `Automático / Juego / Texto / Cine / Ahorro`, audio estéreo Opus limpio sin NS/AGC/AEC, e integración con el montaje nativo de CinemaCord: mosaico en voz y PiP automático en DM). Antes de tocar código, dime si hay alguna decisión abierta clave (por ejemplo, si lo hacemos como plugin separado o módulo dentro de CinemaCord y qué servidor de señalización prefieres para pruebas locales/remotas).
+> Empieza por hacer un breve diseño de la estructura de carpetas y ejecutar la **Fase 1** (señalización + WebRTC HW v1 con perfiles `Automático / Juego / Texto / Cine / Ahorro`, H.264 como mínimo común garantizado, audio estéreo Opus limpio sin NS/AGC/AEC, e integración con el montaje nativo de CinemaCord: mosaico en voz y PiP automático en DM). Antes de tocar código, dime si hay alguna decisión abierta clave (por ejemplo, si lo hacemos como plugin separado o módulo dentro de CinemaCord y qué servidor de señalización prefieres para pruebas locales/remotas).
