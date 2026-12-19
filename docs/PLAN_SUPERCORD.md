@@ -38,7 +38,10 @@ Cero edición de JSON incluso para **plugins completamente nuevos**, sin servido
    - *(Opcional: si algún día quieres fijar un orden o añadir un repo de otra cuenta, SuperCord también puede mezclar un `catalog.json` local/remoto como respaldo.)*
 3. **Detección de versión y descarga (sin gastar API):**
    - Para cada repo encontrado, hace una petición HTTPS ligera a `https://github.com/{full_name}/releases/latest` sin seguir el redirect `302`, y lee el tag desde `Location` (`.../releases/tag/v0.4.1` → `0.4.1`).
-   - Descarga el `.zip` por convención `https://github.com/{full_name}/releases/download/{tag}/{Repo}-Addon.zip` (si no coincide el nombre, fallback a consultar `assets` en la API de la release y coger el primer `*.zip`).
+   - Descarga el `.zip` por convención automática:
+     1. `<Repo>-Addon.zip` o `*-Addon.zip` (bundle multiplataforma, ej. `CinemaCord-Addon.zip`, `DiscordP2P-Addon.zip`).
+     2. Si no existe, busca el zip específico de la plataforma actual: `*-win-x64.zip` / `*-macos-universal.zip` / `*-linux-x64.zip` (ej. `ScreenShareEnhanced-win-x64.zip`).
+     3. Como último fallback, consulta `assets` en la API de la release y elige el primer `.zip` compatible.
    - Si existe `SHA256SUMS.txt` en esa release, verifica el `SHA-256`; si no, comprueba igualmente HTTPS, tamaño válido y que el `.zip` sea íntegro antes de extraerlo.
 4. **Actualización atómica y segura en cliente:**
    - Descarga el `.zip` a un temporal y comprueba integridad (y `SHA-256` opcional si está disponible).
