@@ -135,8 +135,28 @@ Plugins
   - Botón `Buscar actualizaciones` y badge `vX → vY` en la tarjeta del plugin.
 - **Criterio de aceptación:** al publicar un repo nuevo con el topic `supercord-plugin` (o una release `v0.4.1` de un plugin existente), SuperCord lo detecta solo, aparece en la sección `SuperCord`, y se instala/actualiza en 1 clic sin tocar ningún JSON.
 
-### Fase 4 — Instalador unificado
-- Crear instalador ligero de `SuperCord` (Windows `.exe`, macOS `.pkg`, Linux `install.sh` / `.deb` / `.rpm`) que encadena sobre Vencord/Equicord y migra instalaciones previas de CinemaCord.
+### Fase 4 — Instalador unificado (reutilizando la filosofía de CinemaCord)
+El instalador de **SuperCord** hereda literalmente el diseño validado de `installer/CinemaCord.iss` + `installer/windows/install-addon.ps1` (cero rastro en *Aplicaciones de Windows*, `PrivilegesRequired=lowest`, escritura **UTF-8 sin BOM**):
+- **Autodetección completa al abrir el instalador:** detecta `Discord` / `DiscordPTB` / `DiscordCanary`, `Vencord` (`vencord.asar`, `desktop.asar`, `dist/patcher.js` ignorando `migrateLegacyToAsar`), `Equicord` (`equicord.asar`, `desktop.asar`, `dist/patcher.js`), `DiscordP2P` y `CinemaCord` previo.
+- **4 modos (preseleccionado automáticamente según lo detectado):**
+  1. **Con Vencord oficial:** descarga **temporalmente** `VencordInstaller` oficial → lo ejecuta para instalar/reparar Vencord → **borra el instalador temporal** → encadena SuperCord encima.
+  2. **Con Equicord:** instala/parchea Equicord + encadena SuperCord.
+  3. **Solo añadir SuperCord:** conserva tu Vencord / Equicord / DiscordP2P actual sin sustituirlo.
+  4. **Desinstalar por completo:** restaura Discord limpio y elimina todo rastro.
+- **Migración transparente:** detecta instalaciones antiguas de `CinemaCord` (`%LOCALAPPDATA%\CinemaCord\addon-dist`) y las importa a `SuperCord/plugins/CinemaCord/<version>/` sin perder ajustes ni sesión de YouTube.
+- Multiplataforma: Windows `.exe`, macOS `.pkg`, Linux `install.sh` / `.deb` / `.rpm`.
+
+---
+
+## 5. Blindaje ante actualizaciones de Discord y Vencord/Equicord
+
+Para que **SuperCord siga funcionando siempre** sin romperse cuando Discord o Vencord se actualicen:
+
+1. **Resolución dinámica del patcher en cada arranque:** `supercord-loader.js` no depende de una ruta fija; si Vencord cambia de `dist/patcher.js` a `vencord.asar` (o el usuario cambia entre Vencord y Equicord), re-descubre el destino válido al instante e ignora stubs legacy (`migrateLegacyToAsar`).
+2. **Auto-reparación ante actualizaciones de Discord (`app-*` nueva):** cuando Discord se actualiza crea una nueva carpeta `app-<version>\resources\` que puede sobrescribir el shim; el instalador/mantenimiento (y un chequeo ligero en segundo plano al abrir SuperCord) detecta la nueva carpeta `app-*` y re-encadena `supercord-loader.js` automáticamente sobre el Vencord/Equicord vigente.
+3. **Inyección de plugins tolerante a cambios de Vencord:** usar varios patrones de anclaje para `PluginMeta` y, si ninguno encaja en una futura build de Vencord, registrar igualmente los plugins directamente en runtime (`Vencord.Plugins.plugins`) sin romper el arranque ni los IPCs.
+4. **Sección `SuperCord` en `Plugins` a prueba de cambios DOM:** anclar por estructura/texto (`Search for a plugin...`), nunca por clases CSS hasheadas de Discord. Si un rediseño futuro impide montar la cabecera `SuperCord`, **no se oculta ningún plugin**: todos siguen funcionando y accesibles en el grid normal.
+5. **Aislamiento total + Safe Mode:** cada plugin carga dentro de su propio `try/catch`; si Discord falla 2 veces seguidas en `< 15 s` tras el arranque, SuperCord entra en Modo Seguro y deja arrancar Vencord/Equicord puro.
 
 ---
 
