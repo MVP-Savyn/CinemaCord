@@ -17,9 +17,8 @@ En **SuperCord** haremos algo incluso más limpio para nuestros plugins (que pue
 
 | Método | Límite sin token | Recomendación |
 | :--- | :--- | :--- |
-| **Redirect de `github.com/{o}/{r}/releases/latest` → `releases/tag/vX.Y.Z`** | **Ilimitado** (sin API REST ni archivos extra) | **Canal principal.** `HEAD`/`GET` sin seguir redirect lee el tag más reciente (`Location: .../tag/v0.4.1`) en milisegundos. No requiere subir `manifest.json` ni `SHA256SUMS.txt`. |
-| **`SHA256SUMS.txt` / `manifest.json` en la release** | **Ilimitado** (CDN de GitHub Releases) | **Opcional.** Si la release lo incluye, se verifica el hash; si no, se valida igualmente por HTTPS + tamaño + integridad del `.zip`. |
-| **GitHub API `/repos/{o}/{r}/releases/latest` con `ETag`** | 60 req/h por IP (`304 Not Modified` **no gasta cuota**) | **Fallback opcional**, p. ej. para mostrar notas de versión. |
+| **Redirect de `github.com/{o}/{r}/releases/latest` → `releases/tag/vX.Y.Z`** | **Ilimitado** (sin API REST ni archivos extra) | **Canal principal.** `HEAD`/`GET` sin seguir redirect lee el tag más reciente (`Location: .../tag/v0.4.1`) en milisegundos. No requiere subir archivos extra. |
+| **GitHub API `/repos/{o}/{r}/releases/latest` con `ETag`** | 60 req/h por IP (`304 Not Modified` **no gasta cuota**) | **Fallback opcional**, p. ej. para mostrar notas de versión o buscar el primer `.zip` de la release. |
 
 #### Flujo 100% automático por etiqueta (GitHub Topic `supercord-plugin`)
 Cero edición de JSON incluso para **plugins completamente nuevos**, sin servidores externos y sin tokens:
@@ -42,9 +41,8 @@ Cero edición de JSON incluso para **plugins completamente nuevos**, sin servido
      1. `<Repo>-Addon.zip` o `*-Addon.zip` (bundle multiplataforma, ej. `CinemaCord-Addon.zip`, `DiscordP2P-Addon.zip`).
      2. Si no existe, busca el zip específico de la plataforma actual: `*-win-x64.zip` / `*-macos-universal.zip` / `*-linux-x64.zip` (ej. `ScreenShareEnhanced-win-x64.zip`).
      3. Como último fallback, consulta `assets` en la API de la release y elige el primer `.zip` compatible.
-   - Si existe `SHA256SUMS.txt` en esa release, verifica el `SHA-256`; si no, comprueba igualmente HTTPS, tamaño válido y que el `.zip` sea íntegro antes de extraerlo.
 4. **Actualización atómica y segura en cliente:**
-   - Descarga el `.zip` a un temporal y comprueba integridad (y `SHA-256` opcional si está disponible).
+   - Descarga el `.zip` a un temporal y comprueba que sea un archivo `.zip` íntegro por HTTPS.
    - Extrae en `plugins/<id>/<newVersion>/` (mantiene la versión anterior intacta hasta confirmar arranque correcto).
    - Cambia `activeVersion` en `state.json`.
    - Muestra un botón discreto **`Reiniciar Discord`** (o aplica al siguiente reinicio).
@@ -109,7 +107,7 @@ Plugins
 2. **Carga aislada por plugin:** cada `native.cjs` y `renderer.js` corre dentro de su propio `try/catch`; si un plugin falla, los demás y Vencord arrancan intactos.
 3. **Detección de colisión:** antes de registrar un plugin en `Vencord.Plugins.plugins`, comprueba si ya existe uno con el mismo `id` para no pisarlo.
 4. **Safe Mode anticrash:** si Discord se cierra inesperadamente 2 veces seguidas en `< 15 s` durante el arranque, `supercord-loader.js` salta los plugins externos y deja arrancar Vencord/Equicord puro con una notificación para desactivar el plugin culpable.
-5. **Verificación de descarga:** descarga por HTTPS desde `github.com`, protección anti-*Zip Slip* y validación de integridad del `.zip` (y `SHA-256` si la release publica `SHA256SUMS.txt`).
+5. **Verificación de descarga:** descarga por HTTPS desde `github.com`, protección anti-*Zip Slip* y validación de integridad del `.zip` antes de extraerlo.
 6. **Multi-plataforma (`win32`, `darwin`, `linux`):** rutas estándar de cada OS y selección automática del asset de `catalog.json` según `process.platform` y `process.arch`.
 7. **Migración transparente desde CinemaCord actual:** si el usuario ya tiene `%LOCALAPPDATA%\CinemaCord\addon-dist`, al instalar SuperCord lo detecta e importa automáticamente como `plugins/CinemaCord/<version>/` sin perder ajustes ni sesión de YouTube.
 
@@ -132,7 +130,7 @@ Plugins
 ### Fase 3 — Descubridor + Actualizador desde GitHub (1 clic + automático)
 - Implementar `manager/main.cjs`:
   - `checkUpdates()` (consulta `api.github.com/search/repositories?q=user:MVP-Savyn+topic:supercord-plugin` cada 6 h con caché local + redirect `releases/latest` por repo).
-  - `installOrUpdate(pluginId)` (descarga HTTPS, extracción anti-Zip-Slip en carpeta nueva, validación `.zip` y `SHA-256` opcional, cambio atómico en `state.json`, rollback en fallo).
+  - `installOrUpdate(pluginId)` (descarga HTTPS, extracción anti-Zip-Slip en carpeta nueva, validación de integridad del `.zip`, cambio atómico en `state.json`, rollback en fallo).
   - `uninstall(pluginId)` (limpieza segura de archivos y procesos sidecar).
   - Botón `Buscar actualizaciones` y badge `vX → vY` en la tarjeta del plugin.
 - **Criterio de aceptación:** al publicar un repo nuevo con el topic `supercord-plugin` (o una release `v0.4.1` de un plugin existente), SuperCord lo detecta solo, aparece en la sección `SuperCord`, y se instala/actualiza en 1 clic sin tocar ningún JSON.

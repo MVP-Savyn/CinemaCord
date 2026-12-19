@@ -74,7 +74,7 @@ Discord Desktop
 └── plugins/
     ├── cinemacord/
     │   └── 0.3.0/
-    │       ├── manifest.json          # id, name, version, csp, ipcPrefix, permissions, sha256
+    │       ├── manifest.json          # id, name, version, csp, ipcPrefix, permissions
     │       ├── native.cjs             # Opcional: métodos Main Process
     │       ├── renderer.js            # Opcional: módulo Renderer (Vencord plugin def)
     │       ├── renderer.css           # Opcional: estilos
@@ -100,7 +100,6 @@ Publicado en un repositorio propio (p. ej. `SavinCord/supercord-catalog` o GitHu
       "minLoaderVersion": "1.0.0",
       "compatibleClients": ["vencord", "equicord"],
       "downloadUrl": "https://github.com/.../releases/download/v0.3.0/cinemacord-bundle.zip",
-      "sha256": "<hex-sha256-verificado-antes-de-extraer>",
       "changelog": "..."
     }
   ]
@@ -121,7 +120,7 @@ Publicado en un repositorio propio (p. ej. `SavinCord/supercord-catalog` o GitHu
    - El hook `onHeadersReceived` únicamente **añade** (nunca borra ni reemplaza) directivas a la cabecera CSP existente de Discord/Vencord.
 4. **Actualizaciones atómicas y Rollback automático:**
    - Al descargar una nueva versión de un plugin:
-     1. Verifica el hash `SHA-256` del paquete descargado.
+     1. Descarga el paquete por HTTPS y valida que el `.zip` esté íntegro (anti-*Zip Slip*).
      2. Extrae en una carpeta nueva `plugins/<id>/<newVersion>/` (sin pisar la versión anterior).
      3. Marca `<newVersion>` como activa en `state.json`.
      4. Si al reiniciar falla `require()` o el registro del plugin, vuelve automáticamente a `<previousVersion>`.
