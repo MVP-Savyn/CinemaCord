@@ -1,5 +1,10 @@
 export type MediaType = "movie" | "series";
 
+export interface FirewallStatus {
+    supported: boolean;
+    allowed: boolean;
+}
+
 export interface StremioAddonManifest {
     id: string;
     name: string;

@@ -115,6 +115,7 @@ declare module "@utils/types" {
         NUMBER: number;
         BOOLEAN: number;
         SELECT: number;
+        COMPONENT: number;
     };
     export default function definePlugin<T>(def: T): T;
 }

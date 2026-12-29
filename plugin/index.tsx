@@ -55,6 +55,8 @@ type NativeApi = {
     getStatus: () => Promise<{ stremio: StremioServerStatus; tunnel: TunnelState; activeRoom: CinemaRoomSnapshot | null; hostSecret: string | null; }>;
     fetchPosterImage: (posterUrl?: string) => Promise<{ base64: string; mime: string; filename: string; } | null>;
     closeCinemaSession: () => Promise<{ ok: boolean; }>;
+    checkFirewallStatus: () => Promise<import("./types").FirewallStatus>;
+    allowInFirewall: () => Promise<import("./types").FirewallStatus>;
     openPipPopoutWindow: (url: string, opts?: {
         x?: number;
         y?: number;
@@ -743,6 +745,53 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     backdrop.onclick = closeModal;
     document.body.appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
+
+    // Check Windows Firewall status asynchronously; show translucent banner if blocked/missing
+    const fwNative = getNative();
+    if (fwNative?.checkFirewallStatus) {
+        fwNative.checkFirewallStatus().then(fw => {
+            if (!fw?.supported || fw.allowed || !backdrop.isConnected) return;
+            if (card.querySelector(".cc-fw-banner")) return;
+
+            const banner = document.createElement("div");
+            banner.className = "cc-fw-banner";
+
+            const fwInfo = document.createElement("div");
+            fwInfo.className = "cc-fw-info";
+
+            const fwTitle = document.createElement("div");
+            fwTitle.className = "cc-fw-title";
+            fwTitle.textContent = s.firewallBannerTitle;
+
+            const fwDesc = document.createElement("div");
+            fwDesc.className = "cc-fw-desc";
+            fwDesc.textContent = s.firewallBannerDesc;
+            fwInfo.append(fwTitle, fwDesc);
+
+            const fwBtn = document.createElement("button");
+            fwBtn.type = "button";
+            fwBtn.className = "cc-fw-btn";
+            fwBtn.textContent = s.firewallAllowBtn;
+            fwBtn.onclick = async ev => {
+                ev.stopPropagation();
+                if (!fwNative.allowInFirewall || fwBtn.disabled) return;
+                fwBtn.disabled = true;
+                fwBtn.textContent = s.firewallWaitingUac;
+                try {
+                    const next = await fwNative.allowInFirewall();
+                    if (next?.allowed) {
+                        banner.remove();
+                        return;
+                    }
+                } catch {}
+                fwBtn.disabled = false;
+                fwBtn.textContent = s.firewallAllowBtn;
+            };
+
+            banner.append(fwInfo, fwBtn);
+            title.insertAdjacentElement("afterend", banner);
+        }).catch(() => {});
+    }
 }
 
 /* ============================================================================

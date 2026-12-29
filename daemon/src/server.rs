@@ -59,6 +59,10 @@ fn cors_layer() -> CorsLayer {
 
 pub fn build_public_router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(serde_json::json!({ "ok": true, "service": "cinemacord" })) }),
+        )
         .route("/cinema/{token}", get(handle_watch_page).head(handle_watch_page_head))
         .route("/cinema/{token}/", get(handle_watch_page).head(handle_watch_page_head))
         .route("/assets/{file}", get(handle_asset_get).head(handle_asset_head))
@@ -133,6 +137,7 @@ pub fn build_control_router(state: AppState) -> Router {
         .route("/control/mirror/close", post(ctrl_mirror_close))
         .route("/control/session/close", post(ctrl_session_close))
         .route("/control/tunnel/start", post(ctrl_tunnel_start))
+        .route("/control/tunnel/prewarm", post(ctrl_tunnel_prewarm))
         .route("/control/tunnel/stop", post(ctrl_tunnel_stop))
         .route("/control/tunnel/login", post(ctrl_tunnel_login))
         .route("/control/tunnel/auth-state", get(ctrl_tunnel_auth_state))
@@ -1089,9 +1094,9 @@ async fn ctrl_launch_start(
         }
     };
 
-    // Wait up to 2.5s extra for tunnel; if still negotiating, update asynchronously
-    let tunnel = if let Some(handle) = tunnel_fut {
-        match tokio::time::timeout(Duration::from_millis(2500), handle).await {
+    // Wait up to 2.5s extra for tunnel; if still negotiating, reuse the existing handle asynchronously
+    let tunnel = if let Some(mut handle) = tunnel_fut {
+        match tokio::time::timeout(Duration::from_millis(2500), &mut handle).await {
             Ok(Ok(t)) => {
                 if t.running && t.public_url.is_some() {
                     state.rooms.set_public_url(t.public_url.clone());
@@ -1099,19 +1104,19 @@ async fn ctrl_launch_start(
                 }
                 t
             }
-            _ => {
-                // Keep monitoring tunnel completion in background
-                let tun_bg = state.tunnel.clone();
+            Ok(Err(_)) => state.tunnel.get_state(),
+            Err(_) => {
+                // Keep monitoring the same in-flight tunnel task (never spawn a second start_tunnel)
                 let rooms_bg = state.rooms.clone();
                 let room_tok = room.token.clone();
-                let mport = state.media_port;
                 tokio::spawn(async move {
-                    let t = tun_bg.start_tunnel(mport).await;
-                    if t.running && t.public_url.is_some() {
-                        rooms_bg.set_public_url(t.public_url.clone());
-                        if let Some(r) = rooms_bg.get_room(&room_tok) {
-                            let updated = rooms_bg.get_snapshot(&r);
-                            r.broadcast("state", &updated);
+                    if let Ok(t) = handle.await {
+                        if t.running && t.public_url.is_some() {
+                            rooms_bg.set_public_url(t.public_url.clone());
+                            if let Some(r) = rooms_bg.get_room(&room_tok) {
+                                let updated = rooms_bg.get_snapshot(&r);
+                                r.broadcast("state", &updated);
+                            }
                         }
                     }
                 });
@@ -1321,8 +1326,8 @@ async fn ctrl_youtube_sync_start(
         .start_youtube_sync_media(&room, video_id, title, body.thumbnail)
         .await;
 
-    let tunnel = if let Some(handle) = tunnel_fut {
-        match tokio::time::timeout(Duration::from_millis(2500), handle).await {
+    let tunnel = if let Some(mut handle) = tunnel_fut {
+        match tokio::time::timeout(Duration::from_millis(2500), &mut handle).await {
             Ok(Ok(t)) => {
                 if t.running && t.public_url.is_some() {
                     state.rooms.set_public_url(t.public_url.clone());
@@ -1330,18 +1335,18 @@ async fn ctrl_youtube_sync_start(
                 }
                 t
             }
-            _ => {
-                let tun_bg = state.tunnel.clone();
+            Ok(Err(_)) => state.tunnel.get_state(),
+            Err(_) => {
                 let rooms_bg = state.rooms.clone();
                 let room_tok = room.token.clone();
-                let mport = state.media_port;
                 tokio::spawn(async move {
-                    let t = tun_bg.start_tunnel(mport).await;
-                    if t.running && t.public_url.is_some() {
-                        rooms_bg.set_public_url(t.public_url.clone());
-                        if let Some(r) = rooms_bg.get_room(&room_tok) {
-                            let updated = rooms_bg.get_snapshot(&r);
-                            r.broadcast("state", &updated);
+                    if let Ok(t) = handle.await {
+                        if t.running && t.public_url.is_some() {
+                            rooms_bg.set_public_url(t.public_url.clone());
+                            if let Some(r) = rooms_bg.get_room(&room_tok) {
+                                let updated = rooms_bg.get_snapshot(&r);
+                                r.broadcast("state", &updated);
+                            }
                         }
                     }
                 });
@@ -1494,9 +1499,9 @@ async fn ctrl_youtube_start(
         }
     };
 
-    // Wait up to 2.5s extra for tunnel; if still negotiating, update asynchronously
-    let tunnel = if let Some(handle) = tunnel_fut {
-        match tokio::time::timeout(Duration::from_millis(2500), handle).await {
+    // Wait up to 2.5s extra for tunnel; if still negotiating, reuse the existing handle asynchronously
+    let tunnel = if let Some(mut handle) = tunnel_fut {
+        match tokio::time::timeout(Duration::from_millis(2500), &mut handle).await {
             Ok(Ok(t)) => {
                 if t.running && t.public_url.is_some() {
                     state.rooms.set_public_url(t.public_url.clone());
@@ -1504,19 +1509,19 @@ async fn ctrl_youtube_start(
                 }
                 t
             }
-            _ => {
-                // Keep monitoring tunnel completion in background
-                let tun_bg = state.tunnel.clone();
+            Ok(Err(_)) => state.tunnel.get_state(),
+            Err(_) => {
+                // Keep monitoring the same in-flight tunnel task (never spawn a second start_tunnel)
                 let rooms_bg = state.rooms.clone();
                 let room_tok = room.token.clone();
-                let mport = state.media_port;
                 tokio::spawn(async move {
-                    let t = tun_bg.start_tunnel(mport).await;
-                    if t.running && t.public_url.is_some() {
-                        rooms_bg.set_public_url(t.public_url.clone());
-                        if let Some(r) = rooms_bg.get_room(&room_tok) {
-                            let updated = rooms_bg.get_snapshot(&r);
-                            r.broadcast("state", &updated);
+                    if let Ok(t) = handle.await {
+                        if t.running && t.public_url.is_some() {
+                            rooms_bg.set_public_url(t.public_url.clone());
+                            if let Some(r) = rooms_bg.get_room(&room_tok) {
+                                let updated = rooms_bg.get_snapshot(&r);
+                                r.broadcast("state", &updated);
+                            }
                         }
                     }
                 });
@@ -1596,14 +1601,15 @@ async fn ctrl_session_close(State(state): State<AppState>) -> impl IntoResponse 
         .rooms
         .close_all_rooms("El host ha terminado la sesión.")
         .await;
-    // Allow 220ms for SSE "closed" broadcast to flush through Cloudflare Tunnel before killing cloudflared
+    // Allow 220ms for SSE "closed" broadcast to flush through Cloudflare Tunnel before rotating cloudflared
     let tun = state.tunnel.clone();
     let rooms = state.rooms.clone();
+    let media_port = state.media_port;
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(220)).await;
         if rooms.get_active_room().is_none() {
-            tun.stop_tunnel().await;
             rooms.set_public_url(None);
+            tun.rotate_in_background(media_port);
         }
     });
     Json(serde_json::json!({ "ok": true }))
@@ -1613,6 +1619,13 @@ async fn ctrl_tunnel_start(State(state): State<AppState>) -> impl IntoResponse {
     let st = state.tunnel.start_tunnel(state.media_port).await;
     state.rooms.set_public_url(st.public_url.clone());
     Json(st)
+}
+
+async fn ctrl_tunnel_prewarm(State(state): State<AppState>) -> impl IntoResponse {
+    if !state.tunnel.is_using_named_tunnel() {
+        state.tunnel.ensure_prewarmed(state.media_port);
+    }
+    Json(serde_json::json!({ "ok": true, "tunnel": state.tunnel.get_state() }))
 }
 
 async fn ctrl_tunnel_stop(State(state): State<AppState>) -> impl IntoResponse {

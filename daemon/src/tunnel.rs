@@ -1,5 +1,6 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +22,158 @@ static NAMED_TUNNEL_READY_RE: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 
+pub fn is_valid_quick_tunnel_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(sub) = rest.strip_suffix(".trycloudflare.com") else {
+        return false;
+    };
+    if sub.is_empty() || !sub.contains('-') {
+        // Real quick tunnels are always multi-word hyphenated subdomains (e.g. foo-bar-baz-qux.trycloudflare.com).
+        // Rejects reserved hosts like api.trycloudflare.com, www.trycloudflare.com, etc.
+        return false;
+    }
+    !matches!(
+        sub,
+        "api"
+            | "www"
+            | "update"
+            | "argotunnel"
+            | "tunnel"
+            | "status"
+            | "docs"
+            | "developers"
+            | "dash"
+            | "try"
+            | "cftunnel"
+            | "cloudflared"
+    )
+}
+
+fn parse_doh_ipv4(body: &str) -> Option<IpAddr> {
+    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let status = json.get("Status").and_then(|v| v.as_u64()).unwrap_or(99);
+    if status != 0 {
+        return None;
+    }
+    let answers = json.get("Answer").and_then(|v| v.as_array())?;
+    for ans in answers {
+        let rr_type = ans.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+        if rr_type != 1 {
+            continue;
+        }
+        if let Some(ip_str) = ans.get("data").and_then(|v| v.as_str()) {
+            if let Ok(ip) = ip_str.trim().parse::<IpAddr>() {
+                if ip.is_ipv4() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verifies a new trycloudflare quick tunnel via an independent DoH resolver (`dns.google`) first
+/// (so we never poison `1.1.1.1` or the OS DNS cache with a premature NXDOMAIN),
+/// then checks `/health` by pinning the resolved IPv4 with full TLS SNI before returning `true`.
+async fn wait_for_tunnel_ready(public_url: &str, max_wait: Duration) -> bool {
+    let host = public_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host.is_empty() {
+        return false;
+    }
+
+    let client = match reqwest::Client::builder()
+        .user_agent("CinemaCord/0.4")
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    // Initial grace period after QUIC registration so Cloudflare's authoritative DNS
+    // publishes the subdomain before our first recursive lookup (SOA negative TTL is 60s!).
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let google_doh_url = format!("https://dns.google/resolve?name={}&type=A", host);
+    let cf_doh_url = format!("https://1.1.1.1/dns-query?name={}&type=A", host);
+    let mut resolved_ip: Option<IpAddr> = None;
+    let mut google_failures: u32 = 0;
+
+    while tokio::time::Instant::now() < deadline {
+        let use_cf_fallback = google_failures >= 2;
+        let query_url = if use_cf_fallback {
+            &cf_doh_url
+        } else {
+            &google_doh_url
+        };
+        let mut req = client.get(query_url);
+        if use_cf_fallback {
+            req = req.header("accept", "application/dns-json");
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(body) = resp.text().await {
+                    if let Some(ip) = parse_doh_ipv4(&body) {
+                        resolved_ip = Some(ip);
+                        break;
+                    }
+                }
+                if !use_cf_fallback {
+                    google_failures = 0;
+                }
+            }
+            _ => {
+                if !use_cf_fallback {
+                    google_failures += 1;
+                }
+            }
+        }
+
+        let delay_ms = if use_cf_fallback { 2000 } else { 1500 };
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+
+    let Some(ip) = resolved_ip else {
+        warn!("DoH did not resolve {} within {:?}", host, max_wait);
+        return false;
+    };
+
+    let health_client = reqwest::Client::builder()
+        .user_agent("CinemaCord/0.4")
+        .timeout(Duration::from_secs(3))
+        .resolve(host, SocketAddr::new(ip, 443))
+        .build()
+        .unwrap_or(client);
+
+    let health_url = format!("{}/health", public_url.trim_end_matches('/'));
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = health_client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                info!("Tunnel edge health verified via {}: {}", ip, health_url);
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+    warn!(
+        "Tunnel DNS resolved to {} but /health did not respond 2xx within {:?}: {}",
+        ip, max_wait, health_url
+    );
+    false
+}
+
 #[derive(Default)]
 struct LoginState {
     child: Option<Child>,
@@ -38,10 +191,10 @@ struct NamedConfig {
 pub struct TunnelManager {
     guard: Arc<ProcessGuard>,
     http: reqwest::Client,
-    state: Mutex<TunnelState>,
+    state: Arc<Mutex<TunnelState>>,
     child: AsyncMutex<Option<Child>>,
     start_lock: AsyncMutex<()>,
-    generation: Mutex<u64>,
+    generation: Arc<Mutex<u64>>,
     named_cfg: Mutex<NamedConfig>,
     login: AsyncMutex<LoginState>,
 }
@@ -49,7 +202,7 @@ pub struct TunnelManager {
 impl TunnelManager {
     pub fn new(guard: Arc<ProcessGuard>) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("CinemaCord/0.3")
+            .user_agent("CinemaCord/0.4")
             .timeout(Duration::from_secs(60))
             .build()
             .expect("tunnel reqwest client");
@@ -57,13 +210,13 @@ impl TunnelManager {
         Self {
             guard,
             http,
-            state: Mutex::new(TunnelState {
+            state: Arc::new(Mutex::new(TunnelState {
                 binary_installed: installed,
                 ..Default::default()
-            }),
+            })),
             child: AsyncMutex::new(None),
             start_lock: AsyncMutex::new(()),
-            generation: Mutex::new(0),
+            generation: Arc::new(Mutex::new(0)),
             named_cfg: Mutex::new(NamedConfig::default()),
             login: AsyncMutex::new(LoginState::default()),
         }
@@ -79,22 +232,59 @@ impl TunnelManager {
     }
 
     pub fn find_cloudflared_binary() -> Option<PathBuf> {
+        let exe = if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        };
         let local = Self::cloudflared_binary_path();
         if local.exists() {
             return Some(local);
         }
-        // Reuse DiscordP2P's cloudflared if present
+
+        // Reuse DiscordP2P or ScreenShareEnhanced cloudflared if present
+        let mut bases: Vec<PathBuf> = Vec::new();
+        #[cfg(windows)]
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            bases.push(PathBuf::from(local_app));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            bases.push(PathBuf::from(home).join("Library").join("Application Support"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            bases.push(PathBuf::from(xdg));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            bases.push(PathBuf::from(home).join(".local").join("share"));
+        }
         if let Some(parent) = get_data_dir().parent() {
-            let exe = if cfg!(windows) {
-                "cloudflared.exe"
-            } else {
-                "cloudflared"
-            };
-            let sibling = parent.join("DiscordP2P").join("bin").join(exe);
-            if sibling.exists() {
-                return Some(sibling);
+            bases.push(parent.to_path_buf());
+        }
+        for base in bases {
+            for sibling_app in ["DiscordP2P", "ScreenShareEnhanced"] {
+                let candidate = base.join(sibling_app).join("bin").join(exe);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
             }
         }
+
+        // Also check system PATH
+        if let Ok(path_env) = std::env::var("PATH") {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            for dir in path_env.split(sep) {
+                let trimmed = dir.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let candidate = PathBuf::from(trimmed).join(exe);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+
         None
     }
 
@@ -209,6 +399,15 @@ impl TunnelManager {
         }
     }
 
+    pub fn is_using_named_tunnel(&self) -> bool {
+        let (named_tunnel, named_host) = self
+            .named_cfg
+            .lock()
+            .map(|c| (c.tunnel_name.clone(), c.hostname.clone()))
+            .unwrap_or_default();
+        Self::is_logged_in() && !named_tunnel.is_empty() && !named_host.is_empty()
+    }
+
     pub async fn read_auth_state(&self) -> CloudflareAuthState {
         let installed = Self::find_cloudflared_binary().is_some();
         if Self::is_logged_in() {
@@ -310,10 +509,130 @@ impl TunnelManager {
     }
 
     pub fn get_state(&self) -> TunnelState {
-        self.state
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Starts (or reuses) a Quick Tunnel in the background with gentle retry backoff
+    /// so the next playback begins instantly with an already-verified URL.
+    pub fn ensure_prewarmed(self: &Arc<Self>, local_media_port: u16) {
+        if self.is_using_named_tunnel() {
+            return;
+        }
+        let cur = self.get_state();
+        if (cur.running && cur.public_url.is_some()) || cur.status == "starting" {
+            return;
+        }
+        let target_gen = *self.generation.lock().unwrap();
+        if let Ok(mut s) = self.state.lock() {
+            s.status = "starting".to_string();
+            s.error = None;
+            s.mode = Some("quick".to_string());
+        }
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let backoffs = [0u64, 4, 12, 25];
+            for (attempt, delay_s) in backoffs.into_iter().enumerate() {
+                if delay_s > 0 {
+                    tokio::time::sleep(Duration::from_secs(delay_s)).await;
+                }
+                if *mgr.generation.lock().unwrap() != target_gen {
+                    return;
+                }
+                let _lock = mgr.start_lock.lock().await;
+                if *mgr.generation.lock().unwrap() != target_gen {
+                    return;
+                }
+                let st = mgr.get_state();
+                if st.running && st.public_url.is_some() {
+                    return;
+                }
+                let out = mgr.start_tunnel_locked(local_media_port, target_gen).await;
+                if out.running && out.public_url.is_some() {
+                    return;
+                }
+                warn!(
+                    "Warm tunnel attempt {}/{} failed: {:?}",
+                    attempt + 1,
+                    backoffs.len(),
+                    out.error
+                );
+            }
+            if *mgr.generation.lock().unwrap() == target_gen {
+                if let Ok(mut s) = mgr.state.lock() {
+                    if !s.running && s.status == "starting" {
+                        s.status = "error".to_string();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Destroys the currently used tunnel immediately (privacy: rotates public URL)
+    /// and pre-warms a fresh verified Quick Tunnel in the background for the next session.
+    pub fn rotate_in_background(self: &Arc<Self>, local_media_port: u16) {
+        if self.is_using_named_tunnel() {
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                mgr.stop_tunnel().await;
+            });
+            return;
+        }
+        let had_tunnel = {
+            let s = self.get_state();
+            s.running || s.status == "starting" || s.public_url.is_some()
+        };
+        if !had_tunnel {
+            return;
+        }
+        let my_gen = {
+            let mut g = self.generation.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.running = false;
+            s.public_url = None;
+            s.status = "starting".to_string();
+            s.error = None;
+            s.mode = Some("quick".to_string());
+        }
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let backoffs = [0u64, 4, 12, 25];
+            for (attempt, delay_s) in backoffs.into_iter().enumerate() {
+                if delay_s > 0 {
+                    tokio::time::sleep(Duration::from_secs(delay_s)).await;
+                }
+                if *mgr.generation.lock().unwrap() != my_gen {
+                    return;
+                }
+                let _lock = mgr.start_lock.lock().await;
+                if *mgr.generation.lock().unwrap() != my_gen {
+                    return;
+                }
+                if attempt == 0 {
+                    info!("Rotating used Quick Tunnel in background for privacy & warm next start");
+                    mgr.stop_child_only().await;
+                }
+                let out = mgr.start_tunnel_locked(local_media_port, my_gen).await;
+                if out.running && out.public_url.is_some() {
+                    return;
+                }
+                warn!(
+                    "Rotated warm tunnel attempt {}/{} failed: {:?}",
+                    attempt + 1,
+                    backoffs.len(),
+                    out.error
+                );
+            }
+            if *mgr.generation.lock().unwrap() == my_gen {
+                if let Ok(mut s) = mgr.state.lock() {
+                    if !s.running && s.status == "starting" {
+                        s.status = "error".to_string();
+                    }
+                }
+            }
+        });
     }
 
     pub async fn start_tunnel(&self, local_media_port: u16) -> TunnelState {
@@ -324,7 +643,15 @@ impl TunnelManager {
                 return s;
             }
         }
+        let gen = {
+            let mut g = self.generation.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        self.start_tunnel_locked(local_media_port, gen).await
+    }
 
+    async fn start_tunnel_locked(&self, local_media_port: u16, gen: u64) -> TunnelState {
         let bin = match self.ensure_installed().await {
             Ok(b) => b,
             Err(e) => {
@@ -344,12 +671,6 @@ impl TunnelManager {
         };
 
         self.stop_child_only().await;
-
-        let gen = {
-            let mut g = self.generation.lock().unwrap();
-            *g += 1;
-            *g
-        };
 
         let (named_tunnel, named_host) = self
             .named_cfg
@@ -432,43 +753,116 @@ impl TunnelManager {
         let stdout = child.stdout.take();
         *self.child.lock().await = Some(child);
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
-        let named_host_for_task = named_host.clone();
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+        let url_tx = Arc::new(Mutex::new(Some(url_tx)));
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<()>();
+        let conn_tx = Arc::new(Mutex::new(Some(conn_tx)));
 
-        let spawn_reader = |stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-                            tx: tokio::sync::mpsc::Sender<String>,
-                            use_named: bool,
-                            named_host: String| {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if use_named {
-                        if NAMED_TUNNEL_READY_RE.is_match(&line) {
-                            let _ = tx.send(format!("https://{}", named_host)).await;
+        for (idx, stream_opt) in [
+            stderr.map(|s| Box::new(BufReader::new(s)) as Box<dyn tokio::io::AsyncBufRead + Unpin + Send>),
+            stdout.map(|s| Box::new(BufReader::new(s)) as Box<dyn tokio::io::AsyncBufRead + Unpin + Send>),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(reader) = stream_opt {
+                let tx_clone = url_tx.clone();
+                let conn_clone = conn_tx.clone();
+                let state_watch = self.state.clone();
+                let gen_watch = self.generation.clone();
+                let named_host_for_task = named_host.clone();
+                let is_stderr = idx == 0;
+                tokio::spawn(async move {
+                    let mut lines = reader.lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let lower = line.to_ascii_lowercase();
+                        if lower.contains("err ") || lower.contains("error") || lower.contains("failed") {
+                            warn!("[cloudflared] {}", line);
                         }
-                    } else if let Some(m) = QUICK_TUNNEL_URL_RE.find(&line) {
-                        let _ = tx.send(m.as_str().to_string()).await;
+                        if lower.contains("registered tunnel connection") || NAMED_TUNNEL_READY_RE.is_match(&line) {
+                            if let Ok(mut guard) = conn_clone.lock() {
+                                if let Some(tx) = guard.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            if use_named {
+                                if let Ok(mut guard) = tx_clone.lock() {
+                                    if let Some(tx) = guard.take() {
+                                        let _ = tx.send(format!("https://{}", named_host_for_task));
+                                    }
+                                }
+                            }
+                        }
+                        if !use_named {
+                            for m in QUICK_TUNNEL_URL_RE.find_iter(&line) {
+                                let candidate = m.as_str();
+                                if !is_valid_quick_tunnel_url(candidate) {
+                                    warn!("[cloudflared] Ignoring reserved/non-tunnel URL: {}", candidate);
+                                    continue;
+                                }
+                                if let Ok(mut guard) = tx_clone.lock() {
+                                    if let Some(tx) = guard.take() {
+                                        let _ = tx.send(candidate.to_string());
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-            });
-        };
-
-        if let Some(err_s) = stderr {
-            spawn_reader(Box::new(err_s), tx.clone(), use_named, named_host_for_task.clone());
+                    // If the active cloudflared process exits unexpectedly, invalidate state
+                    // so room creation never hands out a dead tunnel URL.
+                    if is_stderr && *gen_watch.lock().unwrap() == gen {
+                        if let Ok(mut s) = state_watch.lock() {
+                            if s.running && s.public_url.is_some() {
+                                warn!("[cloudflared] Tunnel exited unexpectedly; clearing URL");
+                                s.running = false;
+                                s.public_url = None;
+                                s.status = "stopped".to_string();
+                            }
+                        }
+                    }
+                });
+            }
         }
-        if let Some(out_s) = stdout {
-            spawn_reader(Box::new(out_s), tx, use_named, named_host_for_task);
-        }
 
-        let res = tokio::time::timeout(Duration::from_secs(24), rx.recv()).await;
-        let current_gen = *self.generation.lock().unwrap();
-        if current_gen != gen {
+        let res = tokio::time::timeout(Duration::from_secs(24), url_rx).await;
+        if *self.generation.lock().unwrap() != gen {
             return self.get_state();
         }
 
         match res {
-            Ok(Some(public_url)) => {
-                info!("Cloudflare Tunnel ready ({}): {}", mode, public_url);
+            Ok(Ok(public_url)) => {
+                if !use_named {
+                    // Wait briefly for cloudflared edge QUIC registration + DoH propagation
+                    // so Discord and browsers never cache a premature NXDOMAIN error.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn_rx).await;
+                    if *self.generation.lock().unwrap() != gen {
+                        return self.get_state();
+                    }
+                    let ready = wait_for_tunnel_ready(&public_url, Duration::from_secs(40)).await;
+                    if *self.generation.lock().unwrap() != gen {
+                        return self.get_state();
+                    }
+                    if !ready {
+                        warn!(
+                            "Quick tunnel {} did not verify via DoH/health within 40s; discarding so retry gets a fresh tunnel",
+                            public_url
+                        );
+                        self.stop_child_only().await;
+                        let st = TunnelState {
+                            running: false,
+                            public_url: None,
+                            status: "error".to_string(),
+                            error: Some("El túnel Cloudflare no completó la verificación DNS/health a tiempo; reintentando…".to_string()),
+                            binary_installed: true,
+                            mode: Some(mode.to_string()),
+                        };
+                        if let Ok(mut s) = self.state.lock() {
+                            *s = st.clone();
+                        }
+                        return st;
+                    }
+                }
+                info!("Cloudflare Tunnel ready ({}, verified=true): {}", mode, public_url);
                 let st = TunnelState {
                     running: true,
                     public_url: Some(public_url),
@@ -522,5 +916,43 @@ impl TunnelManager {
             s.status = "stopped".to_string();
             s.error = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_api_and_reserved_trycloudflare_subdomains() {
+        assert!(!is_valid_quick_tunnel_url("https://api.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://API.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://www.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://try.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://tunnel.trycloudflare.com"));
+        assert!(is_valid_quick_tunnel_url("https://demand-gcc-happens-sat.trycloudflare.com"));
+        assert!(is_valid_quick_tunnel_url("https://a-b-c.trycloudflare.com"));
+    }
+
+    #[test]
+    fn extracts_real_tunnel_url_even_after_api_url_on_same_line() {
+        let line = "err posting to https://api.trycloudflare.com/tunnel; assigned https://happy-gold-stream-test.trycloudflare.com";
+        let found = QUICK_TUNNEL_URL_RE
+            .find_iter(line)
+            .map(|m| m.as_str())
+            .find(|u| is_valid_quick_tunnel_url(u));
+        assert_eq!(found, Some("https://happy-gold-stream-test.trycloudflare.com"));
+    }
+
+    #[test]
+    fn parses_doh_ipv4_answer_and_rejects_nxdomain() {
+        let ok_json = r#"{"Status":0,"Answer":[{"name":"a-b.trycloudflare.com.","type":1,"TTL":300,"data":"104.16.230.132"}]}"#;
+        assert_eq!(parse_doh_ipv4(ok_json), Some("104.16.230.132".parse().unwrap()));
+
+        let nxdomain = r#"{"Status":3,"Authority":[{"name":"trycloudflare.com.","type":6}]}"#;
+        assert_eq!(parse_doh_ipv4(nxdomain), None);
+
+        let no_a = r#"{"Status":0,"Answer":[{"name":"a-b.trycloudflare.com.","type":5,"data":"target.example."}]}"#;
+        assert_eq!(parse_doh_ipv4(no_a), None);
     }
 }

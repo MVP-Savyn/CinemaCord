@@ -52,7 +52,8 @@ export const SETTINGS_I18N: Record<PluginLang, {
             allowHevcPassthrough: "Remux HEVC/H.265 sin recodificar vídeo (0% CPU vídeo; desactivar si alguien usa Firefox sin soporte HEVC)",
             safeHttpsOnly: "Modo Seguro (Solo HTTPS / Debrid): bloquea automáticamente enlaces P2P (magnet/torrent) y solo permite streams HTTPS directos o archivos locales",
             vpnGuardTorrents: "Guardia VPN para torrents: impide iniciar descargas BitTorrent P2P si no detecta una VPN activa en el sistema o el proxy VPN local",
-            hideStremioLegalNotice: "Ocultar el aviso de responsabilidad legal al abrir Stremio"
+            hideStremioLegalNotice: "Ocultar el aviso de responsabilidad legal al abrir Stremio",
+            windowsFirewall: "Permisos del Firewall de Windows para conexiones directas/LAN y sincronización local de CinemaCord."
         },
         subDefaultOff: "Desactivado (no activar automáticamente)",
         subDefaultPriority: "Según prioridad de idiomas (1 → 2)",
@@ -78,7 +79,8 @@ export const SETTINGS_I18N: Record<PluginLang, {
             allowHevcPassthrough: "Remux HEVC/H.265 without re-encoding video (0% video CPU; disable if someone uses Firefox without HEVC support)",
             safeHttpsOnly: "Safe Mode (HTTPS / Debrid Only): automatically blocks P2P links (magnet/torrent) and only allows direct HTTPS streams or local files",
             vpnGuardTorrents: "VPN Guard for torrents: prevents starting P2P BitTorrent downloads unless an active system VPN or local VPN proxy is detected",
-            hideStremioLegalNotice: "Hide the legal responsibility notice when opening Stremio"
+            hideStremioLegalNotice: "Hide the legal responsibility notice when opening Stremio",
+            windowsFirewall: "Windows Firewall permissions for direct/LAN connections and local CinemaCord sync."
         },
         subDefaultOff: "Off (do not enable automatically)",
         subDefaultPriority: "Follow language priority (1 → 2)",
@@ -181,7 +183,13 @@ export const PLUGIN_STRINGS = {
         stremioLegalTitle: "Aviso de uso responsable — Stremio",
         stremioLegalBody: "CinemaCord solo conecta con Stremio Web y metadatos oficiales (Cinemeta / OpenSubtitles) sin incluir addons de terceros. Úsalo únicamente con contenido libre de derechos (Dominio Público / Archive.org / Creative Commons), tus propios servidores multimedia (Jellyfin / Plex / Emby) o canales gratuitos autorizados. Eres responsable de los addons que añadas y de respetar la legislación de tu país.",
         stremioLegalContinue: "Continuar",
-        stremioLegalDontShow: "No mostrar de nuevo"
+        stremioLegalDontShow: "No mostrar de nuevo",
+        firewallBannerTitle: "Firewall de Windows pendiente",
+        firewallBannerDesc: "Permite CinemaCord para evitar bloqueos en conexiones directas/LAN y sincronización.",
+        firewallAllowBtn: "Permitir en Firewall",
+        firewallWaitingUac: "Esperando UAC…",
+        firewallAllowedLabel: "Firewall: Permitido ✓",
+        firewallCheckingLabel: "Comprobando Firewall…"
     },
     en: {
         guest: "Guest",
@@ -276,6 +284,12 @@ export const PLUGIN_STRINGS = {
         stremioLegalTitle: "Responsible Use Notice — Stremio",
         stremioLegalBody: "CinemaCord only connects to Stremio Web and official metadata (Cinemeta / OpenSubtitles) without bundling any third-party addons. Use it exclusively with public-domain / Creative Commons content (e.g. Archive.org), your own personal media server (Jellyfin / Plex / Emby), or authorized free streams. You are solely responsible for any addons you install and for complying with local copyright laws.",
         stremioLegalContinue: "Continue",
-        stremioLegalDontShow: "Don't show again"
+        stremioLegalDontShow: "Don't show again",
+        firewallBannerTitle: "Windows Firewall permission needed",
+        firewallBannerDesc: "Allow CinemaCord to avoid blocks on direct/LAN connections and sync.",
+        firewallAllowBtn: "Allow in Firewall",
+        firewallWaitingUac: "Waiting for UAC…",
+        firewallAllowedLabel: "Firewall: Allowed ✓",
+        firewallCheckingLabel: "Checking Firewall…"
     }
 } as const;

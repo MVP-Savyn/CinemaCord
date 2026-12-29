@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { ConnectSrc, CspPolicies, ImageAndMediaSrc } from "@main/csp";
 import { app, BrowserView, BrowserWindow, dialog, IpcMainInvokeEvent, ipcMain, shell, WebContentsView } from "electron";
 
-import { daemonRequest, ensureDaemonStarted, getDaemonHandleSync, getDataDir, stopDaemon } from "./daemonClient";
+import { daemonRequest, ensureDaemonStarted, findDaemonBinary, getDaemonHandleSync, getDataDir, stopDaemon } from "./daemonClient";
 import type {
     CinemaMediaInfo,
     CinemaRoomSnapshot,
@@ -529,7 +529,7 @@ async function startCinemaViaDaemon(
         const roomTitle = res.snapshot.media?.title || title;
         const roomPoster = res.snapshot.media?.poster || poster;
         void (async () => {
-            for (let i = 0; i < 12; i++) {
+            for (let i = 0; i < 30; i++) {
                 await new Promise(r => setTimeout(r, 2000));
                 if (cancelledLaunchIds.has(id) || id !== activeLaunchId) return;
                 try {
@@ -2374,6 +2374,7 @@ export async function initCinema(_: IpcMainInvokeEvent, stremioServerUrl?: strin
         room: CinemaRoomSnapshot | null;
         hostSecret: string | null;
     }>("/control/status", { timeoutMs: 6000 });
+    void daemonRequest("/control/tunnel/prewarm", { method: "POST", timeoutMs: 4000 }).catch(() => {});
     return {
         port: h.mediaPort,
         stremio: st.stremio,
@@ -2767,16 +2768,60 @@ export async function youtubeSearch(
     return res?.results ?? [];
 }
 
+function watchTunnelReadyForRoom(roomToken: string, roomTitle: string, roomPoster: string, streamMode: StreamShareMode = "tunnel") {
+    void (async () => {
+        for (let i = 0; i < 30; i++) {
+            await new Promise(r => setTimeout(r, 2000));
+            try {
+                const st = await daemonRequest<{ tunnel?: TunnelState; room?: CinemaRoomSnapshot | null; }>("/control/status", { timeoutMs: 4000 });
+                if (!st?.room || st.room.token !== roomToken) return;
+                const base = st.tunnel?.running ? (st.tunnel?.publicUrl || "") : "";
+                const roomUrl = st.room.publicUrl || "";
+                const fullUrl = (roomUrl && /^https:\/\//i.test(roomUrl))
+                    ? roomUrl
+                    : (base && /^https:\/\//i.test(base)
+                        ? `${base.replace(/\/+$/, "")}/cinema/${encodeURIComponent(roomToken)}`
+                        : "");
+                if (fullUrl) {
+                    syncNamedTunnelCsp(base || fullUrl);
+                    pushBridgeEvent({
+                        kind: "tunnel-ready",
+                        data: {
+                            token: roomToken,
+                            publicUrl: fullUrl,
+                            title: st.room.media?.title || roomTitle,
+                            poster: st.room.media?.poster || roomPoster,
+                            streamMode
+                        }
+                    });
+                    return;
+                }
+            } catch {}
+        }
+    })();
+}
+
 export async function startCinemaFromYouTube(
     _: IpcMainInvokeEvent,
     hostName: string,
     videoId: string,
     ensurePublicTunnel = true
 ): Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }> {
-    return daemonRequest<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>("/control/youtube/start", {
+    const res = await daemonRequest<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>("/control/youtube/start", {
         body: { videoId, hostName, ensurePublicTunnel },
         timeoutMs: 90_000
     });
+    if (res?.tunnel?.publicUrl) {
+        syncNamedTunnelCsp(res.tunnel.publicUrl);
+    } else if (ensurePublicTunnel && res?.snapshot?.token && !res.snapshot.publicUrl) {
+        watchTunnelReadyForRoom(
+            res.snapshot.token,
+            res.snapshot.media?.title || "YouTube",
+            res.snapshot.media?.poster || "",
+            "tunnel"
+        );
+    }
+    return res;
 }
 
 export async function startYouTubeSyncRoom(
@@ -2796,34 +2841,12 @@ export async function startYouTubeSyncRoom(
     if (res?.tunnel?.publicUrl) {
         syncNamedTunnelCsp(res.tunnel.publicUrl);
     } else if (ensurePublicTunnel && res?.snapshot?.token && !res.snapshot.publicUrl) {
-        const roomToken = res.snapshot.token;
-        const roomTitle = res.snapshot.media?.title || title || "YouTube";
-        const roomPoster = res.snapshot.media?.poster || thumbnail || "";
-        void (async () => {
-            for (let i = 0; i < 25; i++) {
-                await new Promise(r => setTimeout(r, 1200));
-                try {
-                    const st = await daemonRequest<{ tunnel?: TunnelState; room?: CinemaRoomSnapshot | null; }>("/control/status", { timeoutMs: 4000 });
-                    if (!st?.room || st.room.token !== roomToken) return;
-                    const base = st.tunnel?.publicUrl || "";
-                    if (base && /^https:\/\//i.test(base)) {
-                        syncNamedTunnelCsp(base);
-                        const fullUrl = st.room.publicUrl || `${base.replace(/\/+$/, "")}/cinema/${encodeURIComponent(roomToken)}`;
-                        pushBridgeEvent({
-                            kind: "tunnel-ready",
-                            data: {
-                                token: roomToken,
-                                publicUrl: fullUrl,
-                                title: st.room.media?.title || roomTitle,
-                                poster: st.room.media?.poster || roomPoster,
-                                streamMode: "tunnel"
-                            }
-                        });
-                        return;
-                    }
-                } catch {}
-            }
-        })();
+        watchTunnelReadyForRoom(
+            res.snapshot.token,
+            res.snapshot.media?.title || title || "YouTube",
+            res.snapshot.media?.poster || thumbnail || "",
+            "tunnel"
+        );
     }
     return res;
 }
@@ -3187,4 +3210,75 @@ export async function closeCinemaSession(_: IpcMainInvokeEvent) {
     activeLaunchAbort = null;
     await daemonRequest("/control/session/close", { method: "POST", timeoutMs: 4000 }).catch(() => {});
     return { ok: true };
+}
+
+export interface FirewallStatus {
+    supported: boolean;
+    allowed: boolean;
+}
+
+function escapePsSingleQuoted(value: string): string {
+    return value.replace(/'/g, "''");
+}
+
+function runPowerShellReadOnly(script: string, timeoutMs = 10000): Promise<string> {
+    return new Promise(resolve => {
+        execFile(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", script],
+            { windowsHide: true, timeout: timeoutMs },
+            (err, stdout) => {
+                if (err) {
+                    resolve("");
+                    return;
+                }
+                resolve(String(stdout || "").trim());
+            }
+        );
+    });
+}
+
+export async function checkFirewallStatus(_?: IpcMainInvokeEvent): Promise<FirewallStatus> {
+    if (process.platform !== "win32") {
+        return { supported: false, allowed: true };
+    }
+    const binPath = findDaemonBinary();
+    if (!binPath) {
+        return { supported: true, allowed: false };
+    }
+    const escaped = escapePsSingleQuoted(path.resolve(binPath));
+    const script = [
+        `$p = [System.IO.Path]::GetFullPath('${escaped}')`,
+        "$filters = @(Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue)",
+        "$rules = @($filters | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' })",
+        "$hasBlock = [bool]($rules | Where-Object { $_.Action -eq 'Block' })",
+        "$allowRules = @($rules | Where-Object { $_.Action -eq 'Allow' })",
+        "$hasTcp = [bool]($allowRules | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'TCP' })",
+        "$hasUdp = [bool]($allowRules | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'UDP' })",
+        "if ((-not $hasBlock) -and $hasTcp -and $hasUdp) { 'ALLOW' } else { 'MISSING' }"
+    ].join("; ");
+    const out = await runPowerShellReadOnly(script);
+    return { supported: true, allowed: out === "ALLOW" };
+}
+
+export async function allowInFirewall(_?: IpcMainInvokeEvent): Promise<FirewallStatus> {
+    if (process.platform !== "win32") {
+        return { supported: false, allowed: true };
+    }
+    const binPath = findDaemonBinary();
+    if (!binPath) {
+        return { supported: true, allowed: false };
+    }
+    const escaped = escapePsSingleQuoted(path.resolve(binPath));
+    const elevatedScript = [
+        `$p = [System.IO.Path]::GetFullPath('${escaped}')`,
+        "Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+        "Remove-NetFirewallRule -DisplayName 'CinemaCord (TCP)','CinemaCord (UDP)' -ErrorAction SilentlyContinue",
+        "New-NetFirewallRule -DisplayName 'CinemaCord (TCP)' -Direction Inbound -Action Allow -Protocol TCP -Program $p -Profile Any -Enabled True | Out-Null",
+        "New-NetFirewallRule -DisplayName 'CinemaCord (UDP)' -Direction Inbound -Action Allow -Protocol UDP -Program $p -Profile Any -Enabled True | Out-Null"
+    ].join("; ");
+    const encoded = Buffer.from(elevatedScript, "utf16le").toString("base64");
+    const launcher = `Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${encoded}' -Verb RunAs -Wait`;
+    await runPowerShellReadOnly(launcher, 120000);
+    return checkFirewallStatus();
 }

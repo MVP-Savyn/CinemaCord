@@ -255,10 +255,29 @@ function setupCinemaCordHooks() {
     }).catch(() => {});
 }
 
+function loadOptionalScreenShareCompanion() {
+    try {
+        const candidates = [
+            path.join(ADDON_DIR, "modules", "screenshare-enhanced", "chain-loader.js"),
+            path.join(DATA_BASE, "ScreenShareEnhanced", "addon-dist", "chain-loader.js")
+        ];
+        const modPath = candidates.find(p => fs.existsSync(p));
+        if (!modPath) return;
+        const mod = require(modPath);
+        if (typeof mod?.setupScreenShareHooks === "function") {
+            mod.setupScreenShareHooks();
+            logRuntime(`Loaded opt-in companion ScreenShareEnhanced from ${modPath}`);
+        }
+    } catch (err) {
+        logRuntime(`WARN optional ScreenShareEnhanced companion skipped: ${err && err.message ? err.message : err}`);
+    }
+}
+
 const targetPatcher = resolveOriginalPatcher();
 logRuntime(`Booting chain-loader (addonDir=${ADDON_DIR}, targetPatcher=${targetPatcher || "NONE"})`, true);
 if (targetPatcher) {
     setupCinemaCordHooks();
+    loadOptionalScreenShareCompanion();
     require(targetPatcher);
 } else {
     const resourcesDir = path.dirname(require.main.path);

@@ -1,7 +1,71 @@
 import { definePluginSettings } from "@api/Settings";
 import { OptionType } from "@utils/types";
+import { React, useEffect, useState } from "@webpack/common";
 
-import { getInitialPluginLang, normalizePluginLang, type PluginLang, savePluginLang, SETTINGS_I18N } from "./i18n";
+import { getInitialPluginLang, normalizePluginLang, PLUGIN_STRINGS, type PluginLang, savePluginLang, SETTINGS_I18N } from "./i18n";
+import type { FirewallStatus } from "./types";
+
+function FirewallSettingControl() {
+    const [status, setStatus] = useState<FirewallStatus | null>(null);
+    const [busy, setBusy] = useState(false);
+    const lang = getPluginLang();
+    const s = PLUGIN_STRINGS[lang];
+    const native = (window as any)?.VencordNative?.pluginHelpers?.CinemaCord;
+
+    useEffect(() => {
+        let alive = true;
+        if (!native?.checkFirewallStatus) {
+            setStatus({ supported: false, allowed: true });
+            return;
+        }
+        native.checkFirewallStatus()
+            .then((res: FirewallStatus) => { if (alive) setStatus(res); })
+            .catch(() => { if (alive) setStatus({ supported: false, allowed: true }); });
+        return () => { alive = false; };
+    }, []);
+
+    if (status && !status.supported) return null;
+
+    const handleAllow = async () => {
+        if (!native?.allowInFirewall || busy) return;
+        setBusy(true);
+        try {
+            const next: FirewallStatus = await native.allowInFirewall();
+            setStatus(next);
+        } catch {
+            // Leave current status visible so the user can retry
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const allowed = Boolean(status?.allowed);
+    const statusText = status === null
+        ? s.firewallCheckingLabel
+        : allowed
+            ? s.firewallAllowedLabel
+            : s.firewallBannerTitle;
+
+    return React.createElement(
+        "div",
+        { className: "cc-fw-settings-row" },
+        React.createElement(
+            "span",
+            { className: `cc-fw-settings-status ${status === null ? "" : allowed ? "allowed" : "blocked"}` },
+            statusText
+        ),
+        React.createElement(
+            "button",
+            {
+                type: "button",
+                className: "cc-fw-btn",
+                disabled: busy || status === null,
+                onClick: handleAllow
+            },
+            busy ? s.firewallWaitingUac : s.firewallAllowBtn
+        )
+    );
+}
 
 export const LANGUAGE_CHOICES = [
     { label: "Español", value: "Español" },
@@ -190,6 +254,11 @@ export const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: initCopy.descriptions.hideStremioLegalNotice,
         default: false
+    },
+    windowsFirewall: {
+        type: OptionType.COMPONENT,
+        description: initCopy.descriptions.windowsFirewall,
+        component: FirewallSettingControl
     }
 });
 
