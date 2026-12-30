@@ -2865,6 +2865,48 @@ export async function closeViewerMirror(_: IpcMainInvokeEvent) {
     return { ok: true };
 }
 
+export async function getIrohTicket(_: IpcMainInvokeEvent) {
+    try {
+        return await daemonRequest<{
+            enabled: boolean;
+            alpn?: string;
+            endpointId?: string;
+            ticket?: string;
+            error?: string;
+        }>("/control/iroh/start", { method: "POST", timeoutMs: 8000 });
+    } catch (e: any) {
+        return { enabled: false, error: e?.message || String(e) };
+    }
+}
+
+export async function joinIrohRoom(_: IpcMainInvokeEvent, ticket: string) {
+    try {
+        return await daemonRequest<{
+            ok: boolean;
+            session?: {
+                sessionId: string;
+                mode: string;
+                rttMs?: number | null;
+                localBaseUrl: string;
+            };
+            error?: string;
+        }>("/control/iroh/join", {
+            body: { ticket },
+            timeoutMs: 20_000
+        });
+    } catch (e: any) {
+        return { ok: false, error: e?.message || String(e) };
+    }
+}
+
+export async function leaveIrohSession(_: IpcMainInvokeEvent, sessionId: string) {
+    await daemonRequest("/control/iroh/leave", {
+        body: { sessionId },
+        timeoutMs: 4000
+    }).catch(() => {});
+    return { ok: true };
+}
+
 export async function fetchPosterImage(_: IpcMainInvokeEvent, posterUrl?: string): Promise<{ base64: string; mime: string; filename: string; } | null> {
     if (!posterUrl || !/^https?:\/\//i.test(posterUrl)) return null;
     try {

@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::hls_pipeline::{MediaInputSource, set_allow_hevc_passthrough};
+use crate::iroh_transport::IrohManager;
 use crate::room_manager::{CinemaRoomManager, RoomActionPayload};
 use crate::tunnel::TunnelManager;
 use crate::types::{
@@ -41,6 +42,7 @@ pub struct AppState {
     pub rooms: Arc<CinemaRoomManager>,
     pub tunnel: Arc<TunnelManager>,
     pub youtube: Arc<YouTubeManager>,
+    pub iroh: Arc<IrohManager>,
 }
 
 fn is_remote_tunnel_request(headers: &HeaderMap) -> bool {
@@ -78,7 +80,9 @@ pub fn build_public_router(state: AppState) -> Router {
         .route("/api/room/{token}/clock", get(handle_room_clock))
         .route("/api/room/{token}/action", post(handle_room_action))
         .route("/api/room/{token}/signal", post(handle_room_signal))
+        .route("/api/room/{token}/iroh", get(handle_room_iroh_info))
         .route("/api/room/{token}/download", get(handle_room_download_get).head(handle_room_download_head))
+        .route("/iroh-proxy/{session_id}/{*rest}", axum::routing::any(handle_iroh_proxy))
         .route("/compat/stremio/settings", get(handle_compat_stremio_settings))
         .layer(cors_layer())
         .with_state(state)
@@ -142,6 +146,11 @@ pub fn build_control_router(state: AppState) -> Router {
         .route("/control/tunnel/login", post(ctrl_tunnel_login))
         .route("/control/tunnel/auth-state", get(ctrl_tunnel_auth_state))
         .route("/control/tunnel/config", post(ctrl_tunnel_config))
+        .route("/control/iroh/info", get(ctrl_iroh_info))
+        .route("/control/iroh/start", post(ctrl_iroh_start))
+        .route("/control/iroh/join", post(ctrl_iroh_join))
+        .route("/control/iroh/leave", post(ctrl_iroh_leave))
+        .route("/control/iroh/status", get(ctrl_iroh_status))
         .route("/control/stremio/status", get(ctrl_stremio_status))
         .route("/control/stremio/login", post(ctrl_stremio_login))
         .route("/control/stremio/logout", post(ctrl_stremio_logout))
@@ -1596,6 +1605,84 @@ async fn ctrl_mirror_close(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
 }
 
+async fn handle_room_iroh_info(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if state.rooms.get_room(&token).is_none() {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Room not found" }))).into_response();
+    }
+    Json(state.iroh.info(true).await).into_response()
+}
+
+async fn handle_iroh_proxy(
+    State(state): State<AppState>,
+    AxumPath((session_id, rest)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let path_and_query = format!("/{rest}{query}");
+    let headers = req.headers().clone();
+    let body = axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024)
+        .await
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    state
+        .iroh
+        .proxy_local_request(&session_id, &method, &path_and_query, &headers, body)
+        .await
+}
+
+async fn ctrl_iroh_info(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.iroh.info(false).await)
+}
+
+async fn ctrl_iroh_start(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.iroh.info(true).await)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IrohJoinPayload {
+    ticket: String,
+}
+
+async fn ctrl_iroh_join(
+    State(state): State<AppState>,
+    Json(body): Json<IrohJoinPayload>,
+) -> Response {
+    match state.iroh.join_via_ticket(&body.ticket).await {
+        Ok(sess) => Json(serde_json::json!({ "ok": true, "session": sess })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IrohLeavePayload {
+    session_id: String,
+}
+
+async fn ctrl_iroh_leave(
+    State(state): State<AppState>,
+    Json(body): Json<IrohLeavePayload>,
+) -> impl IntoResponse {
+    let closed = state.iroh.close_session(&body.session_id);
+    Json(serde_json::json!({ "ok": closed }))
+}
+
+async fn ctrl_iroh_status(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "info": state.iroh.info(false).await,
+        "sessions": state.iroh.list_sessions()
+    }))
+}
+
 async fn ctrl_session_close(State(state): State<AppState>) -> impl IntoResponse {
     state
         .rooms
@@ -1821,6 +1908,8 @@ mod tests {
             torrent,
             stremio,
         ));
+        let cancel = CancellationToken::new();
+        let iroh = Arc::new(IrohManager::new(media_port, cancel.clone()));
         let state = AppState {
             media_port,
             control_port,
@@ -1828,8 +1917,8 @@ mod tests {
             rooms,
             tunnel,
             youtube: Arc::new(YouTubeManager::new(guard)),
+            iroh,
         };
-        let cancel = CancellationToken::new();
         let c1 = cancel.clone();
         let c2 = cancel.clone();
         let pub_app = build_public_router(state.clone());

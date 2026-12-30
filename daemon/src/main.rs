@@ -1,5 +1,6 @@
 mod hls_pipeline;
 mod hls_store;
+mod iroh_transport;
 mod process_guard;
 mod room_manager;
 mod server;
@@ -16,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
+use crate::iroh_transport::IrohManager;
 use crate::process_guard::{spawn_parent_watchdog, ProcessGuard};
 use crate::room_manager::CinemaRoomManager;
 use crate::server::{build_control_router, build_public_router, AppState};
@@ -128,6 +130,7 @@ async fn main() {
     ));
 
     let youtube = Arc::new(YouTubeManager::new(guard.clone()));
+    let iroh = Arc::new(IrohManager::new(actual_media_port, shutdown.clone()));
 
     let state = AppState {
         media_port: actual_media_port,
@@ -136,6 +139,7 @@ async fn main() {
         rooms: rooms.clone(),
         tunnel: tunnel.clone(),
         youtube,
+        iroh: iroh.clone(),
     };
 
     let pub_app = build_public_router(state.clone());
@@ -200,5 +204,6 @@ async fn main() {
     info!("Shutting down cinemacord-daemon cleanly...");
     rooms.close_all_rooms("El servidor de CinemaCord se ha cerrado.").await;
     tunnel.stop_tunnel().await;
+    iroh.shutdown().await;
     drop(guard);
 }

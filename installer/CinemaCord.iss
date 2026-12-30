@@ -7,7 +7,7 @@
 
 #define MyAppName "CinemaCord"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.1"
+  #define MyAppVersion "0.4.3"
 #endif
 #define MyAppPublisher "SavinCord"
 #define MyAppURL "https://github.com/MVP-Savyn/CinemaCord"

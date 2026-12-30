@@ -11,7 +11,7 @@ import type { CinemaRoomSnapshot, StreamShareMode, StremioServerStatus, TunnelSt
 
 const t = () => PLUGIN_STRINGS[getPluginLang()];
 
-const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?/i;
+const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?(?:#[^\s)>\]]*)?/i;
 
 type BridgeEventEntry = {
     seq?: number;
@@ -79,6 +79,9 @@ type NativeApi = {
     youtubeSearch: (query: string) => Promise<YouTubeSearchResult[]>;
     startCinemaFromYouTube: (hostName: string, videoId: string, ensurePublicTunnel?: boolean) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
     startYouTubeSyncRoom: (hostName: string, videoId: string, title?: string, thumbnail?: string, ensurePublicTunnel?: boolean) => Promise<{ snapshot: CinemaRoomSnapshot; hostSecret: string; tunnel: TunnelState; }>;
+    getIrohTicket?: () => Promise<{ enabled: boolean; endpointId?: string; ticket?: string; error?: string; }>;
+    joinIrohRoom?: (ticket: string) => Promise<{ ok: boolean; session?: { sessionId: string; mode: string; rttMs?: number | null; localBaseUrl: string; }; error?: string; }>;
+    leaveIrohSession?: (sessionId: string) => Promise<{ ok: boolean }>;
 };
 
 function getNative(): NativeApi | null {
@@ -2829,6 +2832,34 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
         return;
     }
 
+    const irohMatch = roomUrl.match(/#iroh=([A-Za-z0-9_%\-]+)/i);
+    if (irohMatch && token && native?.joinIrohRoom) {
+        try {
+            const ticket = decodeURIComponent(irohMatch[1]);
+            const irohRes = await native.joinIrohRoom(ticket);
+            if (irohRes?.ok && irohRes.session?.localBaseUrl) {
+                const irohBase = irohRes.session.localBaseUrl.replace(/\/+$/, "");
+                const irohRoomUrl = `${irohBase}/cinema/${encodeURIComponent(token)}`;
+                const irohSnap = await peekRemoteRoomState(irohRoomUrl, token);
+                if (irohSnap && !irohSnap.closed && irohSnap.token) {
+                    const modeLabel = irohRes.session.mode === "iroh-direct" ? "P2P directo" : "P2P relay";
+                    try { showToast?.(`CinemaCord: Conectado por ${modeLabel} (iroh)`); } catch {}
+                    joinTunnelViewer(
+                        `${irohRoomUrl}?embed=1`,
+                        roomUrl,
+                        token,
+                        irohSnap.media?.title || title || "CinemaCord",
+                        irohSnap
+                    );
+                    return;
+                }
+                void native.leaveIrohSession?.(irohRes.session.sessionId).catch(() => {});
+            }
+        } catch (err) {
+            console.warn("[CinemaCord] iroh join fallback to HTTPS:", err);
+        }
+    }
+
     const remoteSnap = await peekRemoteRoomState(roomUrl, token);
     if (!remoteSnap || remoteSnap.closed || !remoteSnap.token) {
         const reason = remoteSnap?.reason || t().peekUnavailableFallback;
@@ -3052,7 +3083,15 @@ async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, tok
     await deleteSharedInviteMessages();
 
     const s = t();
-    const finalShareUrl = shareUrl;
+    let finalShareUrl = shareUrl;
+    if (!/#iroh=/i.test(finalShareUrl)) {
+        try {
+            const irohInfo = await getNative()?.getIrohTicket?.();
+            if (irohInfo?.enabled && irohInfo.ticket) {
+                finalShareUrl = `${finalShareUrl.split("#")[0]}#iroh=${encodeURIComponent(irohInfo.ticket)}`;
+            }
+        } catch {}
+    }
     const msgContent = `🎬 **${finalTitle}**\n[${s.chatJoinLinkText}](${finalShareUrl})`;
     const { RestAPI } = getCommonStores();
 
