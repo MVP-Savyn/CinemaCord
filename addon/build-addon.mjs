@@ -12,6 +12,96 @@ const esbuild = require("esbuild");
 
 fs.mkdirSync(outDir, { recursive: true });
 
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+
+function parseArgValue(flag) {
+    const idx = process.argv.indexOf(flag);
+    if (idx >= 0 && idx + 1 < process.argv.length) return process.argv[idx + 1];
+    const prefix = `${flag}=`;
+    const match = process.argv.find(a => a.startsWith(prefix));
+    return match ? match.slice(prefix.length) : null;
+}
+
+function normalizePlatform(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim().toLowerCase();
+    const map = {
+        "win-x64": "win-x64",
+        "win32-x64": "win-x64",
+        "windows-x64": "win-x64",
+        "win-arm64": "win-arm64",
+        "win32-arm64": "win-arm64",
+        "windows-arm64": "win-arm64",
+        "linux-x64": "linux-x64",
+        "linux-amd64": "linux-x64",
+        "linux-x86_64": "linux-x64",
+        "linux-arm64": "linux-arm64",
+        "linux-aarch64": "linux-arm64",
+        "macos-universal": "macos-universal",
+        "darwin-universal": "macos-universal",
+        "macos-arm64": "macos-arm64",
+        "darwin-arm64": "macos-arm64",
+        "darwin-aarch64": "macos-arm64",
+        "macos-x64": "macos-x64",
+        "darwin-x64": "macos-x64",
+        "darwin-x86_64": "macos-x64",
+        "universal": "universal"
+    };
+    return map[s] || null;
+}
+
+function detectHostPlatform() {
+    if (process.platform === "win32") return process.arch === "arm64" ? "win-arm64" : "win-x64";
+    if (process.platform === "darwin") return "macos-universal";
+    if (process.platform === "linux") return process.arch === "arm64" ? "linux-arm64" : "linux-x64";
+    return "universal";
+}
+
+const rawPlatformOverride =
+    parseArgValue("--platform") ||
+    process.env.CINEMACORD_TARGET_PLATFORM ||
+    process.env.PLUGIN_PLATFORM ||
+    process.env.TARGET_PLATFORM;
+
+const targetPlatform = rawPlatformOverride
+    ? normalizePlatform(rawPlatformOverride)
+    : detectHostPlatform();
+
+if (!targetPlatform) {
+    throw new Error(`Plataforma objetivo invalida: ${rawPlatformOverride}`);
+}
+
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+function resolveVersion(fallbackVersion) {
+    const candidates = [
+        parseArgValue("--version"),
+        process.env.CINEMACORD_VERSION,
+        process.env.PLUGIN_VERSION,
+        process.env.RELEASE_VERSION,
+        process.env.GITHUB_REF_NAME,
+        fallbackVersion
+    ];
+    for (const raw of candidates) {
+        if (typeof raw !== "string") continue;
+        const normalized = raw.trim().replace(/^v/i, "");
+        if (SEMVER_RE.test(normalized)) return normalized;
+    }
+    throw new Error(`No se pudo determinar una version semver valida (package.json=${fallbackVersion})`);
+}
+
+const pluginVersion = resolveVersion(pkg.version);
+
+function removeIfExists(filePath) {
+    try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {}
+}
+
+// Clear previously generated entrypoints so manifest.json only declares files built in this run
+for (const stale of ["addon-native.cjs", "addon-renderer.js", "addon-renderer.css", "addon-preload.js", "manifest.json"]) {
+    removeIfExists(path.join(outDir, stale));
+}
+
 // 1. Build addon-native.cjs (Main Electron process)
 const cspShimPlugin = {
     name: "cinemacord-csp-shim",
@@ -152,25 +242,84 @@ try {
     try { fs.unlinkSync(tmpEntry); } catch {}
 }
 
-fs.copyFileSync(path.join(__dirname, "chain-loader.js"), path.join(outDir, "chain-loader.js"));
-fs.copyFileSync(path.join(__dirname, "addon-preload.js"), path.join(outDir, "addon-preload.js"));
+const chainLoaderSrc = path.join(__dirname, "chain-loader.js");
+if (fs.existsSync(chainLoaderSrc)) {
+    fs.copyFileSync(chainLoaderSrc, path.join(outDir, "chain-loader.js"));
+}
+const preloadSrc = path.join(__dirname, "addon-preload.js");
+if (fs.existsSync(preloadSrc)) {
+    fs.copyFileSync(preloadSrc, path.join(outDir, "addon-preload.js"));
+}
 for (const iconName of ["cinemacord.png", "cinemacord.ico", "cinemacord.svg"]) {
     const iconSrc = path.join(rootDir, "installer", "assets", iconName);
     if (fs.existsSync(iconSrc)) fs.copyFileSync(iconSrc, path.join(outDir, iconName));
 }
 
-// Bundle Rust sidecar binary if already compiled into daemon/target/release/
-const daemonExe = process.platform === "win32" ? "cinemacord-daemon.exe" : "cinemacord-daemon";
+// Bundle Rust sidecar binary if already compiled into daemon/target/release/ for the target OS
+const targetIsWin = targetPlatform.startsWith("win-");
+const targetIsLinux = targetPlatform.startsWith("linux-");
+const targetIsMac = targetPlatform.startsWith("macos-");
+const targetOsMatchesHost =
+    (targetIsWin && process.platform === "win32") ||
+    (targetIsLinux && process.platform === "linux") ||
+    (targetIsMac && process.platform === "darwin");
+
+const daemonExe = targetIsWin ? "cinemacord-daemon.exe" : "cinemacord-daemon";
 const daemonSrc = path.join(rootDir, "daemon", "target", "release", daemonExe);
-if (fs.existsSync(daemonSrc)) {
+if (targetPlatform !== "macos-universal" && targetOsMatchesHost && fs.existsSync(daemonSrc)) {
     const binDir = path.join(outDir, "bin");
     fs.mkdirSync(binDir, { recursive: true });
     const dest = path.join(binDir, daemonExe);
     fs.copyFileSync(daemonSrc, dest);
-    if (process.platform !== "win32") {
+    if (!targetIsWin) {
         try { fs.chmodSync(dest, 0o755); } catch {}
     }
 }
+
+const hasFile = rel => {
+    const full = path.join(outDir, rel);
+    return fs.existsSync(full) && fs.statSync(full).isFile();
+};
+
+const binDir = path.join(outDir, "bin");
+const hasBinDir = fs.existsSync(binDir) && fs.statSync(binDir).isDirectory();
+const sidecarRel = targetPlatform === "universal" ? null : `bin/${daemonExe}`;
+const hasSidecar = Boolean(sidecarRel && hasBinDir && hasFile(sidecarRel));
+
+if (hasSidecar && !targetIsWin) {
+    try { fs.chmodSync(path.join(outDir, sidecarRel), 0o755); } catch {}
+}
+
+const entrypoints = {
+    native: hasFile("addon-native.cjs") ? "addon-native.cjs" : null,
+    renderer: hasFile("addon-renderer.js") ? "addon-renderer.js" : null,
+    css: hasFile("addon-renderer.css") ? "addon-renderer.css" : null,
+    preload: hasFile("addon-preload.js") ? "addon-preload.js" : null
+};
+
+const manifest = {
+    id: "CinemaCord",
+    name: "CinemaCord",
+    version: pluginVersion,
+    description: typeof pkg.description === "string" && pkg.description.trim()
+        ? pkg.description.trim()
+        : "Modo Cine integrado en llamadas de voz de Discord impulsado por sidecar Rust (librqbit), HLS/fMP4 en RAM y P2P WebRTC",
+    repo: "MVP-Savyn/CinemaCord",
+    ipcPrefix: "CinemaCord",
+    folderName: "src/userplugins/cinemaCord",
+    entrypoints,
+    bin: hasBinDir ? "bin" : null,
+    sidecarBinary: hasSidecar ? sidecarRel : null,
+    platforms: [targetPlatform],
+    csp: {},
+    allowFrameEmbedding: ["web.stremio.com", "app.strem.io"]
+};
+
+fs.writeFileSync(
+    path.join(outDir, "manifest.json"),
+    JSON.stringify(manifest, null, 2) + "\n",
+    "utf8"
+);
 
 for (const f of fs.readdirSync(outDir)) {
     const full = path.join(outDir, f);

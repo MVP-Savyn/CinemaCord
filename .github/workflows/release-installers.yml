@@ -1,4 +1,4 @@
-name: Build & Release CinemaCord Installers
+name: Build & Release CinemaCord Plugins
 
 on:
   push:
@@ -7,38 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.4.0)"
+        description: "Release version override (optional, defaults to package.json)"
         required: false
-        default: "0.4.0"
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  build-addon:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install dependencies & build addon-dist + watch assets
-        run: |
-          npm ci --ignore-scripts
-          npm run build:watch
-          npm run build:addon
-      - name: Package CinemaCord-Addon.zip
-        run: |
-          mkdir -p release-out/zips
-          (cd release-out/addon-dist && zip -r ../zips/CinemaCord-Addon.zip .)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: addon-dist
-          path: |
-            release-out/addon-dist
-            release-out/zips/CinemaCord-Addon.zip
-
-  build-daemon-windows:
+  build-win-x64:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,46 +28,55 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: daemon -> target
-      - name: Build watch assets & cinemacord-daemon.exe
+      - name: Build daemon and addon-dist (win-x64)
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           npm ci --ignore-scripts
           npm run build:daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: daemon-windows
-          path: release-out/addon-dist/bin/cinemacord-daemon.exe
-
-  build-daemon-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: daemon -> target
-      - name: Build Universal macOS cinemacord-daemon (arm64 + x86_64)
+          $ver = ""
+          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $ver = $env:GITHUB_REF_NAME.Substring(1)
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $ver = $env:INPUT_VERSION.Trim().TrimStart("v", "V")
+          }
+          if ($ver) { $env:RELEASE_VERSION = $ver }
+          node addon/build-addon.mjs --platform win-x64
+      - name: Package and verify CinemaCord-win-x64.zip
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          npm ci --ignore-scripts
-          npm run build:watch
-          cargo build --release --manifest-path daemon/Cargo.toml --target aarch64-apple-darwin
-          cargo build --release --manifest-path daemon/Cargo.toml --target x86_64-apple-darwin
-          mkdir -p release-out/addon-dist/bin
-          lipo -create \
-            daemon/target/aarch64-apple-darwin/release/cinemacord-daemon \
-            daemon/target/x86_64-apple-darwin/release/cinemacord-daemon \
-            -output release-out/addon-dist/bin/cinemacord-daemon
-          chmod 755 release-out/addon-dist/bin/cinemacord-daemon
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $srcDir = (Resolve-Path "release-out/addon-dist").Path.TrimEnd('\', '/')
+          $zipDir = "release-out/zips"
+          New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
+          $zipPath = Join-Path (Resolve-Path $zipDir).Path "CinemaCord-win-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            Get-ChildItem -Path $srcDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+              $rel = $_.FullName.Substring($srcDir.Length + 1).Replace("\", "/")
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          $verArgs = @()
+          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $verArgs = @("--version", $env:GITHUB_REF_NAME.Substring(1))
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $verArgs = @("--version", $env:INPUT_VERSION.Trim().TrimStart("v", "V"))
+          }
+          node addon/verify-package.mjs $zipPath --platform win-x64 @verArgs
       - uses: actions/upload-artifact@v4
         with:
-          name: daemon-macos
-          path: release-out/addon-dist/bin/cinemacord-daemon
+          name: CinemaCord-win-x64
+          path: release-out/zips/CinemaCord-win-x64.zip
 
-  build-daemon-linux:
+  build-linux-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,116 +89,118 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: daemon -> target
-      - name: Build Linux cinemacord-daemon
+      - name: Build daemon and addon-dist (linux-x64)
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           npm ci --ignore-scripts
           npm run build:daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: daemon-linux
-          path: release-out/addon-dist/bin/cinemacord-daemon
-
-  build-windows:
-    needs: [build-addon, build-daemon-windows]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: addon-dist
-          path: release-out
-      - uses: actions/download-artifact@v4
-        with:
-          name: daemon-windows
-          path: release-out/addon-dist/bin
-      - name: Fetch official Vencord & Equicord desktop bundles
-        run: node addon/fetch-clients.mjs
-      - name: Build Windows Installer (.exe) with Inno Setup 6
-        shell: pwsh
+          chmod 755 release-out/addon-dist/bin/cinemacord-daemon
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            export RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            export RELEASE_VERSION="${INPUT_VERSION#v}"
+          fi
+          node addon/build-addon.mjs --platform linux-x64
+      - name: Package and verify CinemaCord-linux-x64.zip
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          $ver = "${{ github.event.inputs.version || '0.4.0' }}"
-          if ("${{ github.ref_name }}".StartsWith("v")) {
-            $ver = "${{ github.ref_name }}".TrimStart("v")
-          }
-          & $iscc "/DMyAppVersion=$ver" "installer\CinemaCord.iss"
+          mkdir -p release-out/zips
+          rm -f release-out/zips/CinemaCord-linux-x64.zip
+          (cd release-out/addon-dist && zip -r ../zips/CinemaCord-linux-x64.zip .)
+          VER_ARGS=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER_ARGS=(--version "${GITHUB_REF_NAME#v}")
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VER_ARGS=(--version "${INPUT_VERSION#v}")
+          fi
+          node addon/verify-package.mjs release-out/zips/CinemaCord-linux-x64.zip --platform linux-x64 "${VER_ARGS[@]}"
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-installer
-          path: release-out/CinemaCord-Installer.exe
+          name: CinemaCord-linux-x64
+          path: release-out/zips/CinemaCord-linux-x64.zip
 
-  build-macos:
-    needs: [build-addon, build-daemon-macos]
+  build-macos-universal:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          name: addon-dist
-          path: release-out
-      - uses: actions/download-artifact@v4
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: daemon-macos
-          path: release-out/addon-dist/bin
-      - name: Fetch official Vencord & Equicord desktop bundles
-        run: node addon/fetch-clients.mjs
-      - name: Build macOS .pkg Installer
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Build universal daemon and addon-dist (macos-universal)
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-${{ github.event.inputs.version || '0.4.0' }}}"
-          chmod +x installer/macos/build-macos-pkg.sh installer/macos/postinstall release-out/addon-dist/bin/cinemacord-daemon
-          ./installer/macos/build-macos-pkg.sh "$VER" "release-out/addon-dist" "release-out/clients-dist"
+          npm ci --ignore-scripts
+          npm run build:watch
+          cargo build --release --manifest-path daemon/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path daemon/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p release-out/addon-dist/bin
+          lipo -create \
+            daemon/target/aarch64-apple-darwin/release/cinemacord-daemon \
+            daemon/target/x86_64-apple-darwin/release/cinemacord-daemon \
+            -output release-out/addon-dist/bin/cinemacord-daemon
+          codesign --force --sign - --timestamp=none release-out/addon-dist/bin/cinemacord-daemon
+          codesign --verify --verbose release-out/addon-dist/bin/cinemacord-daemon
+          chmod 755 release-out/addon-dist/bin/cinemacord-daemon
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            export RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            export RELEASE_VERSION="${INPUT_VERSION#v}"
+          fi
+          node addon/build-addon.mjs --platform macos-universal
+      - name: Package and verify CinemaCord-macos-universal.zip
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          mkdir -p release-out/zips
+          rm -f release-out/zips/CinemaCord-macos-universal.zip
+          (cd release-out/addon-dist && zip -r ../zips/CinemaCord-macos-universal.zip .)
+          VER_ARGS=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER_ARGS=(--version "${GITHUB_REF_NAME#v}")
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VER_ARGS=(--version "${INPUT_VERSION#v}")
+          fi
+          node addon/verify-package.mjs release-out/zips/CinemaCord-macos-universal.zip --platform macos-universal "${VER_ARGS[@]}"
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-installer
-          path: release-out/macos/CinemaCord-macOS-Installer.pkg
-
-  build-linux:
-    needs: [build-addon, build-daemon-linux]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: addon-dist
-          path: release-out
-      - uses: actions/download-artifact@v4
-        with:
-          name: daemon-linux
-          path: release-out/addon-dist/bin
-      - name: Install rpmbuild
-        run: sudo apt-get update && sudo apt-get install -y rpm
-      - name: Build Linux .deb and .rpm packages
-        run: |
-          VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-${{ github.event.inputs.version || '0.4.0' }}}"
-          chmod +x installer/linux/build-linux-pkgs.sh installer/linux/install.sh release-out/addon-dist/bin/cinemacord-daemon
-          ./installer/linux/build-linux-pkgs.sh "$VER" "release-out/addon-dist"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-packages
-          path: |
-            release-out/linux/CinemaCord-Linux.deb
-            release-out/linux/CinemaCord-Linux.rpm
+          name: CinemaCord-macos-universal
+          path: release-out/zips/CinemaCord-macos-universal.zip
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-addon, build-windows, build-macos, build-linux]
+    needs: [build-win-x64, build-linux-x64, build-macos-universal]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Verify release assets before upload
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          node addon/verify-package.mjs artifacts/CinemaCord-win-x64/CinemaCord-win-x64.zip --platform win-x64 --version "${TAG_VER}"
+          node addon/verify-package.mjs artifacts/CinemaCord-linux-x64/CinemaCord-linux-x64.zip --platform linux-x64 --version "${TAG_VER}"
+          node addon/verify-package.mjs artifacts/CinemaCord-macos-universal/CinemaCord-macos-universal.zip --platform macos-universal --version "${TAG_VER}"
+          FILES=$(find artifacts -type f | sort)
+          echo "Release files to upload:"
+          echo "${FILES}"
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: false
           files: |
-            artifacts/addon-dist/zips/CinemaCord-Addon.zip
-            artifacts/windows-installer/CinemaCord-Installer.exe
-            artifacts/macos-installer/CinemaCord-macOS-Installer.pkg
-            artifacts/linux-packages/CinemaCord-Linux.deb
-            artifacts/linux-packages/CinemaCord-Linux.rpm
+            artifacts/CinemaCord-win-x64/CinemaCord-win-x64.zip
+            artifacts/CinemaCord-linux-x64/CinemaCord-linux-x64.zip
+            artifacts/CinemaCord-macos-universal/CinemaCord-macos-universal.zip
