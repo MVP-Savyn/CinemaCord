@@ -10,23 +10,17 @@ Add-on no destructivo para **Vencord** y **Equicord** que integra **Stremio** y 
 
 ## Descarga e instalación
 
+CinemaCord se distribuye siguiendo el estándar de paquetes de plugin de **SuperCord** (archivos `.zip` por plataforma con `manifest.json`, entrypoints y el binario sidecar `cinemacord-daemon`).
+
 Todos los enlaces apuntan siempre a la última release publicada:
 
-| Plataforma | Instalador / Método | Descarga directa |
+| Plataforma | Paquete | Descarga directa |
 | --- | --- | --- |
-| **Windows** | Instalador gráfico `.exe` (Inno Setup 6) | [CinemaCord-Installer.exe](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Installer.exe) |
-| **macOS** | Paquete `.pkg` Universal (Apple Silicon & Intel) | [CinemaCord-macOS-Installer.pkg](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-macOS-Installer.pkg) |
-| **Linux (Universal)** | Script unificado (Debian, Arch, Fedora, Flatpak) | [install.sh](https://mvp-savyn.github.io/CinemaCord/install.sh) |
-| **Linux (.deb / .rpm)** | Paquetes nativos | [CinemaCord-Linux.deb](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Linux.deb) · [CinemaCord-Linux.rpm](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Linux.rpm) |
-| **Portable** | Bundle del add-on (`.zip`) | [CinemaCord-Addon.zip](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-Addon.zip) |
+| **Windows (x64)** | Plugin + `bin/cinemacord-daemon.exe` | [CinemaCord-win-x64.zip](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-win-x64.zip) |
+| **Linux (x64)** | Plugin + `bin/cinemacord-daemon` | [CinemaCord-linux-x64.zip](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-linux-x64.zip) |
+| **macOS (Universal)** | Plugin + `bin/cinemacord-daemon` (arm64 + x86_64) | [CinemaCord-macos-universal.zip](https://github.com/MVP-Savyn/CinemaCord/releases/latest/download/CinemaCord-macos-universal.zip) |
 
-Instalación en un comando en Linux:
-
-```bash
-curl -fsSL https://mvp-savyn.github.io/CinemaCord/install.sh | bash
-```
-
-Los instaladores detectan Discord / PTB / Canary y encadenan `CinemaCord` sobre tu instalación existente de **Vencord**, **Equicord** o **DiscordP2P** sin modificar sus archivos base.
+SuperCord detecta, descarga, valida e instala automáticamente el paquete adecuado desde GitHub Releases (topic `supercord-plugin`).
 
 ---
 
