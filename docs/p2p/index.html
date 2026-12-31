@@ -324,6 +324,7 @@
       let pc = null;
       let dc = null;
       let swReadyReg = null;
+      let swInitPromise = null;
       let ownerTimer = null;
       let mounted = false;
       let closedByUs = false;
@@ -341,47 +342,64 @@
         }
       };
 
-      const registerOwner = async () => {
-        const target = navigator.serviceWorker?.controller || swReadyReg?.active;
-        if (!target) return false;
-        return new Promise(resolve => {
-          const ch = new MessageChannel();
-          const t = setTimeout(() => resolve(true), 500);
-          ch.port1.onmessage = () => {
-            clearTimeout(t);
-            resolve(true);
-          };
-          try {
-            target.postMessage({ type: "SW_OWNER_READY" }, [ch.port2]);
-          } catch {
-            clearTimeout(t);
-            resolve(false);
+      const registerOwnerOnce = target => new Promise(resolve => {
+        const ch = new MessageChannel();
+        const t = setTimeout(() => resolve(false), 600);
+        ch.port1.onmessage = () => {
+          clearTimeout(t);
+          resolve(true);
+        };
+        try {
+          target.postMessage({ type: "SW_OWNER_READY" }, [ch.port2]);
+        } catch {
+          clearTimeout(t);
+          resolve(false);
+        }
+      });
+
+      const registerOwner = async (retries = 1) => {
+        for (let i = 0; i < retries; i++) {
+          const target = navigator.serviceWorker?.controller || swReadyReg?.active;
+          if (target) {
+            const ok = await registerOwnerOnce(target);
+            if (ok) return true;
           }
-        });
+          if (i + 1 < retries) {
+            await new Promise(r => setTimeout(r, 250));
+          }
+        }
+        return false;
       };
 
-      const ensureServiceWorker = async () => {
-        if (!("serviceWorker" in navigator)) {
-          throw new Error("Tu navegador no soporta Service Workers para reproducir por P2P.");
-        }
-        swReadyReg = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
-        await navigator.serviceWorker.ready;
-        if (!navigator.serviceWorker.controller) {
-          await new Promise(resolve => {
-            let done = false;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(t);
-              resolve();
-            };
-            const t = setTimeout(finish, 2500);
-            navigator.serviceWorker.addEventListener("controllerchange", finish, { once: true });
-          });
-        }
-        await registerOwner();
-        if (ownerTimer) clearInterval(ownerTimer);
-        ownerTimer = setInterval(() => { void registerOwner(); }, 10000);
+      const ensureServiceWorker = () => {
+        if (swInitPromise) return swInitPromise;
+        swInitPromise = (async () => {
+          if (!("serviceWorker" in navigator)) {
+            throw new Error("Tu navegador no soporta Service Workers para reproducir por P2P.");
+          }
+          swReadyReg = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+          await navigator.serviceWorker.ready;
+          if (!navigator.serviceWorker.controller) {
+            await new Promise(resolve => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(t);
+                resolve();
+              };
+              const t = setTimeout(finish, 3000);
+              navigator.serviceWorker.addEventListener("controllerchange", finish, { once: true });
+            });
+          }
+          await registerOwner(5);
+          if (ownerTimer) clearInterval(ownerTimer);
+          ownerTimer = setInterval(() => { void registerOwner(1); }, 10000);
+        })().catch(err => {
+          swInitPromise = null;
+          throw err;
+        });
+        return swInitPromise;
       };
 
       const teardown = () => {
@@ -457,7 +475,10 @@
           revealed = true;
           document.body.classList.add("app-mounted");
         };
-        appFrame.onload = reveal;
+        appFrame.onload = () => {
+          void registerOwner(2);
+          reveal();
+        };
         appFrame.src = `./app/cinema/${shareTok}`;
         setTimeout(reveal, 2500);
       };

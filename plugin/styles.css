@@ -102,8 +102,8 @@
 
 .cc-secure-tunnel-pill {
     position: absolute;
-    top: 12px;
-    left: 12px;
+    top: 56px;
+    left: 14px;
     z-index: 60;
     display: inline-flex;
     align-items: center;

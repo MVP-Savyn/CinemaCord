@@ -1,3 +1,4 @@
+const SW_VERSION = "2";
 const APP_BASE_RE = /^(.*?\/p2p\/app)(?:\/|$)/i;
 
 self.addEventListener("install", () => {
@@ -92,7 +93,7 @@ function concatUint8Arrays(chunks) {
   return out;
 }
 
-async function getOwnerClient(fallbackClientId) {
+async function findOwnerClientOnce(fallbackClientId) {
   if (ownerClientId) {
     const owned = await self.clients.get(ownerClientId);
     if (owned && !owned.url.includes("/p2p/app/")) return owned;
@@ -108,6 +109,17 @@ async function getOwnerClient(fallbackClientId) {
   if (fallbackClientId) {
     const fb = await self.clients.get(fallbackClientId);
     if (fb && !fb.url.includes("/p2p/app/")) return fb;
+  }
+  return null;
+}
+
+async function getOwnerClient(fallbackClientId) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const found = await findOwnerClientOnce(fallbackClientId);
+    if (found) return found;
+    if (attempt < 3) {
+      await new Promise(r => setTimeout(r, 150));
+    }
   }
   return null;
 }

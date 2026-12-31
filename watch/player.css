@@ -482,6 +482,85 @@
     min-width: 0;
     pointer-events: auto;
   }
+  body:not(.embed-mode) .top-left {
+    max-width: calc(50% - 46px);
+  }
+  .supercord-promo-btn {
+    position: absolute;
+    top: calc(var(--ui-unit) * 0.65);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: calc(var(--ui-unit) * 2.55);
+    height: calc(var(--ui-unit) * 2.15);
+    background: transparent;
+    border: 0;
+    text-decoration: none;
+    cursor: pointer;
+    pointer-events: auto;
+    opacity: 0.92;
+    transition: opacity 180ms ease, filter 180ms ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body.embed-mode .supercord-promo-btn {
+    display: none !important;
+  }
+  .supercord-promo-icon {
+    width: calc(var(--ui-unit) * 2.15);
+    height: calc(var(--ui-unit) * 1.64);
+    filter: drop-shadow(0 4px 12px rgba(56, 189, 248, 0.48)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.55));
+    animation: ccWaterFloat 3.6s ease-in-out infinite;
+    transition: transform 200ms ease, filter 200ms ease;
+  }
+  @keyframes ccWaterFloat {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-3px); }
+  }
+  .supercord-promo-btn:hover,
+  .supercord-promo-btn:focus-visible {
+    opacity: 1;
+    outline: none;
+  }
+  .supercord-promo-btn:hover .supercord-promo-icon,
+  .supercord-promo-btn:focus-visible .supercord-promo-icon {
+    transform: scale(1.12);
+    filter: drop-shadow(0 6px 18px rgba(125, 211, 252, 0.8)) drop-shadow(0 1px 6px rgba(14, 165, 233, 0.65));
+  }
+  .supercord-promo-tip {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%) translateY(-4px);
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: rgba(4, 21, 44, 0.9);
+    border: 1px solid rgba(125, 211, 252, 0.42);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5), 0 0 16px rgba(56, 189, 248, 0.22);
+    color: #e8f9ff;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease, transform 180ms ease;
+  }
+  .supercord-promo-btn:hover .supercord-promo-tip,
+  .supercord-promo-btn:focus-visible .supercord-promo-tip {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  .stage.idle .supercord-promo-btn,
+  .stage.sync-mode .supercord-promo-btn,
+  .stage.os-pip-active .supercord-promo-btn {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
   .viewer-pill {
     display: inline-flex;
     align-items: center;
