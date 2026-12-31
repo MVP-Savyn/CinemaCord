@@ -529,7 +529,7 @@ async function startCinemaViaDaemon(
         const roomTitle = res.snapshot.media?.title || title;
         const roomPoster = res.snapshot.media?.poster || poster;
         void (async () => {
-            for (let i = 0; i < 30; i++) {
+            for (let i = 0; i < 60; i++) {
                 await new Promise(r => setTimeout(r, 2000));
                 if (cancelledLaunchIds.has(id) || id !== activeLaunchId) return;
                 try {
@@ -2770,7 +2770,7 @@ export async function youtubeSearch(
 
 function watchTunnelReadyForRoom(roomToken: string, roomTitle: string, roomPoster: string, streamMode: StreamShareMode = "tunnel") {
     void (async () => {
-        for (let i = 0; i < 30; i++) {
+        for (let i = 0; i < 60; i++) {
             await new Promise(r => setTimeout(r, 2000));
             try {
                 const st = await daemonRequest<{ tunnel?: TunnelState; room?: CinemaRoomSnapshot | null; }>("/control/status", { timeoutMs: 4000 });

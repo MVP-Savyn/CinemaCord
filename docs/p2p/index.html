@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#040308" />
+  <title>CinemaCord · Sala P2P</title>
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #040308;
+      --surface: rgba(18, 14, 34, 0.86);
+      --border: rgba(167, 139, 250, 0.24);
+      --text: #f5f3ff;
+      --muted: #a69ec4;
+      --accent: #7c3aed;
+      --accent-soft: rgba(124, 58, 237, 0.22);
+      --green: #22c55e;
+      --green-soft: rgba(34, 197, 94, 0.18);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.16);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 50% 0%, rgba(124, 58, 237, 0.28), transparent 54%),
+        radial-gradient(circle at 50% 100%, rgba(59, 130, 246, 0.12), transparent 46%),
+        var(--bg);
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+      text-align: center;
+    }
+    body.app-mounted {
+      padding: 0;
+      background: #000;
+    }
+    #appFrame {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #000;
+      display: none;
+      z-index: 10;
+    }
+    body.app-mounted #appFrame { display: block; }
+    body.app-mounted #connectCard { display: none; }
+
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 32px 26px 26px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      position: relative;
+      z-index: 20;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 800;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      text-decoration: none;
+      margin-bottom: 22px;
+    }
+    .brand:hover { color: var(--text); }
+    .brand img { width: 18px; height: 18px; border-radius: 5px; }
+
+    .hero-ring {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 16px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(167, 139, 250, 0.36);
+      color: #c4b5fd;
+      position: relative;
+    }
+    .hero-ring svg { width: 32px; height: 32px; }
+    .hero-ring.ok {
+      background: var(--green-soft);
+      border-color: rgba(34, 197, 94, 0.4);
+      color: #86efac;
+    }
+    .hero-ring.err {
+      background: var(--amber-soft);
+      border-color: rgba(245, 158, 11, 0.4);
+      color: #fcd34d;
+    }
+    .hero-ring.loading::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      border-radius: 50%;
+      border: 2.5px solid rgba(167, 139, 250, 0.16);
+      border-top-color: #a78bfa;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    h1 {
+      font-size: 20px;
+      line-height: 1.25;
+      font-weight: 800;
+      margin-bottom: 8px;
+      word-break: break-word;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(124, 58, 237, 0.18);
+      border: 1px solid rgba(167, 139, 250, 0.25);
+      color: #ddd6fe;
+      font-size: 11px;
+      font-weight: 700;
+      margin-bottom: 14px;
+    }
+    .status {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 18px;
+      line-height: 1.45;
+      min-height: 20px;
+    }
+    .status.ok { color: #86efac; }
+    .status.err { color: #fcd34d; }
+
+    .btn {
+      width: 100%;
+      border: 0;
+      border-radius: 12px;
+      padding: 12px 16px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #fff;
+      background: linear-gradient(135deg, #6e4cf0, #8b5cf6);
+      cursor: pointer;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover:not(:disabled) { transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .hint {
+      margin-top: 14px;
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.45;
+      opacity: 0.82;
+    }
+
+    #disconnectBanner {
+      position: fixed;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 40;
+      display: none;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(20, 14, 34, 0.94);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: #fef3c7;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    #disconnectBanner.show { display: flex; }
+    #bannerRetryBtn {
+      border: 0;
+      border-radius: 8px;
+      padding: 6px 12px;
+      background: #f59e0b;
+      color: #111;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="appFrame" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen></iframe>
+
+  <div id="disconnectBanner">
+    <span>Se perdió la conexión P2P con el host.</span>
+    <button id="bannerRetryBtn" type="button">Reconectar</button>
+  </div>
+
+  <main class="card" id="connectCard">
+    <a class="brand" href="../">
+      <img src="../favicon.svg" alt="" />
+      <span>CinemaCord</span>
+    </a>
+    <div class="hero-ring loading" id="heroRing">
+      <svg id="heroIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="8 5 19 12 8 19 8 5" fill="currentColor" stroke="none" />
+      </svg>
+    </div>
+    <span class="badge">WebRTC P2P Directo · Sin túnel</span>
+    <h1 id="roomTitle">Sala de CinemaCord</h1>
+    <div class="status" id="statusEl">Conectando directamente con el host...</div>
+    <button class="btn" id="primaryBtn" type="button" disabled>Conectando...</button>
+    <p class="hint">
+      Conexión directa desde tu navegador al PC del host. No necesitas instalar ningún plugin.
+    </p>
+  </main>
+
+  <script>
+    (() => {
+      const ICE_SERVERS = [
+        { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" }
+      ];
+
+      const hash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
+      const params = new URLSearchParams(hash);
+      const targetPeer = params.get("peer") || "";
+      const token = params.get("key") || "";
+      const fallbackTitle = params.get("title") || "CinemaCord";
+      const sigBase = params.get("sig") || "wss://0.peerjs.com/peerjs";
+
+      const appFrame = document.getElementById("appFrame");
+      const heroRing = document.getElementById("heroRing");
+      const heroIcon = document.getElementById("heroIcon");
+      const roomTitleEl = document.getElementById("roomTitle");
+      const statusEl = document.getElementById("statusEl");
+      const primaryBtn = document.getElementById("primaryBtn");
+      const disconnectBanner = document.getElementById("disconnectBanner");
+      const bannerRetryBtn = document.getElementById("bannerRetryBtn");
+
+      const randomId = len => {
+        const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        const arr = crypto.getRandomValues(new Uint8Array(len));
+        let out = "";
+        for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+        return out;
+      };
+
+      const buildWsUrl = (base, id, wsTok) => {
+        const u = new URL(base);
+        if (u.hostname.endsWith("peerjs.com") || u.pathname.endsWith("/peerjs")) {
+          u.searchParams.set("key", u.searchParams.get("key") || "peerjs");
+          u.searchParams.set("id", id);
+          u.searchParams.set("token", wsTok);
+          u.searchParams.set("version", "1.5.4");
+        } else {
+          u.searchParams.set("id", id);
+          u.searchParams.set("token", wsTok);
+        }
+        return u.toString();
+      };
+
+      const bytesToBase64 = ab => {
+        const bytes = new Uint8Array(ab);
+        let bin = "";
+        const step = 0x8000;
+        for (let i = 0; i < bytes.length; i += step) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+        }
+        return btoa(bin);
+      };
+
+      const setIcon = kind => {
+        if (kind === "ok") {
+          heroIcon.innerHTML = '<path d="M20 6 9 17l-5-5" />';
+        } else if (kind === "err") {
+          heroIcon.innerHTML = '<path d="M12 9v4" /><path d="M12 17h.01" /><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />';
+        } else {
+          heroIcon.innerHTML = '<polygon points="8 5 19 12 8 19 8 5" fill="currentColor" stroke="none" />';
+        }
+      };
+
+      const setStatus = (msg, kind = "") => {
+        statusEl.textContent = msg;
+        statusEl.className = "status" + (kind ? " " + kind : "");
+        heroRing.className = "hero-ring" + (kind === "ok" ? " ok" : kind === "err" ? " err" : " loading");
+        setIcon(kind);
+      };
+
+      roomTitleEl.textContent = fallbackTitle;
+      document.title = `${fallbackTitle} · CinemaCord`;
+
+      if (!targetPeer || !token) {
+        setStatus("Enlace P2P inválido o incompleto.", "err");
+        primaryBtn.textContent = "Enlace inválido";
+        primaryBtn.disabled = true;
+        return;
+      }
+
+      let ws = null;
+      let pc = null;
+      let dc = null;
+      let swReadyReg = null;
+      let ownerTimer = null;
+      let mounted = false;
+      let closedByUs = false;
+      let roomMeta = { token, title: fallbackTitle };
+
+      const postToSw = (msg, transfer) => {
+        const target = navigator.serviceWorker?.controller || swReadyReg?.active;
+        if (!target) return false;
+        try {
+          if (transfer && transfer.length) target.postMessage(msg, transfer);
+          else target.postMessage(msg);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const registerOwner = async () => {
+        const target = navigator.serviceWorker?.controller || swReadyReg?.active;
+        if (!target) return false;
+        return new Promise(resolve => {
+          const ch = new MessageChannel();
+          const t = setTimeout(() => resolve(true), 500);
+          ch.port1.onmessage = () => {
+            clearTimeout(t);
+            resolve(true);
+          };
+          try {
+            target.postMessage({ type: "SW_OWNER_READY" }, [ch.port2]);
+          } catch {
+            clearTimeout(t);
+            resolve(false);
+          }
+        });
+      };
+
+      const ensureServiceWorker = async () => {
+        if (!("serviceWorker" in navigator)) {
+          throw new Error("Tu navegador no soporta Service Workers para reproducir por P2P.");
+        }
+        swReadyReg = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+        await navigator.serviceWorker.ready;
+        if (!navigator.serviceWorker.controller) {
+          await new Promise(resolve => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(t);
+              resolve();
+            };
+            const t = setTimeout(finish, 2500);
+            navigator.serviceWorker.addEventListener("controllerchange", finish, { once: true });
+          });
+        }
+        await registerOwner();
+        if (ownerTimer) clearInterval(ownerTimer);
+        ownerTimer = setInterval(() => { void registerOwner(); }, 10000);
+      };
+
+      const teardown = () => {
+        closedByUs = true;
+        if (ownerTimer) { clearInterval(ownerTimer); ownerTimer = null; }
+        postToSw({ type: "SW_CLEANUP" });
+        if (dc) { try { dc.close(); } catch {} dc = null; }
+        if (pc) { try { pc.close(); } catch {} pc = null; }
+        if (ws) { try { ws.close(); } catch {} ws = null; }
+      };
+
+      window.addEventListener("beforeunload", teardown);
+      window.addEventListener("focus", () => { void registerOwner(); });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") void registerOwner();
+      });
+
+      navigator.serviceWorker?.addEventListener("controllerchange", () => {
+        void registerOwner();
+      });
+
+      navigator.serviceWorker?.addEventListener("message", ev => {
+        const msg = ev.data;
+        if (!msg || !msg.type) return;
+        if (msg.type === "SW_HTTP_REQ") {
+          if (!dc || dc.readyState !== "open") {
+            postToSw({
+              type: "HTTP_RES_ERR",
+              reqSeq: msg.reqSeq,
+              status: 503,
+              message: "Conexión WebRTC no disponible."
+            });
+            return;
+          }
+          const payload = {
+            type: "HTTP_REQ",
+            reqSeq: msg.reqSeq,
+            method: msg.method || "GET",
+            path: msg.path || "/",
+            headers: msg.headers || {}
+          };
+          if (msg.body && msg.body.byteLength > 0) {
+            payload.bodyBase64 = bytesToBase64(msg.body);
+          }
+          try {
+            dc.send(JSON.stringify(payload));
+          } catch (err) {
+            postToSw({
+              type: "HTTP_RES_ERR",
+              reqSeq: msg.reqSeq,
+              status: 502,
+              message: err?.message || "No se pudo enviar petición WebRTC."
+            });
+          }
+          return;
+        }
+        if (msg.type === "SW_HTTP_ABORT") {
+          if (dc && dc.readyState === "open") {
+            try { dc.send(JSON.stringify({ type: "HTTP_ABORT", reqSeq: msg.reqSeq })); } catch {}
+          }
+        }
+      });
+
+      const mountPlayer = async () => {
+        setStatus("Cargando reproductor...", "ok");
+        await ensureServiceWorker();
+        const shareTok = encodeURIComponent(roomMeta.token || token);
+        mounted = true;
+        disconnectBanner.classList.remove("show");
+        let revealed = false;
+        const reveal = () => {
+          if (revealed) return;
+          revealed = true;
+          document.body.classList.add("app-mounted");
+        };
+        appFrame.onload = reveal;
+        appFrame.src = `./app/cinema/${shareTok}`;
+        setTimeout(reveal, 2500);
+      };
+
+      const showError = msg => {
+        if (mounted) {
+          disconnectBanner.classList.add("show");
+          return;
+        }
+        setStatus(msg, "err");
+        primaryBtn.disabled = false;
+        primaryBtn.textContent = "Reintentar";
+        primaryBtn.onclick = () => {
+          teardown();
+          closedByUs = false;
+          connect();
+        };
+      };
+
+      bannerRetryBtn.onclick = () => {
+        disconnectBanner.classList.remove("show");
+        teardown();
+        closedByUs = false;
+        connect();
+      };
+
+      const connect = () => {
+        primaryBtn.disabled = true;
+        primaryBtn.textContent = "Conectando...";
+        setStatus("Estableciendo conexión directa con el host...");
+
+        const myId = `cc_rx_${randomId(12)}`;
+        const wsTok = randomId(10);
+        const connId = `dc_${randomId(10)}`;
+        let pendingCandidates = [];
+        let authed = false;
+
+        try {
+          ws = new WebSocket(buildWsUrl(sigBase, myId, wsTok));
+          pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+          dc = pc.createDataChannel("cinemacord", { ordered: true });
+          dc.binaryType = "arraybuffer";
+        } catch (err) {
+          showError(err?.message || "No se pudo iniciar WebRTC.");
+          return;
+        }
+
+        const connectTimeout = setTimeout(() => {
+          if (!authed && !closedByUs) {
+            showError("El host no respondió. Comprueba que siga transmitiendo en Discord.");
+          }
+        }, 20000);
+
+        const sendSig = obj => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(obj));
+          }
+        };
+
+        pc.onicecandidate = ev => {
+          if (ev.candidate) {
+            sendSig({
+              type: "CANDIDATE",
+              dst: targetPeer,
+              payload: { candidate: ev.candidate, connectionId: connId, type: "data" }
+            });
+          }
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          if (pc && pc.iceConnectionState === "failed" && !closedByUs) {
+            clearTimeout(connectTimeout);
+            showError("Tu red bloqueó la conexión directa. Pide al host activar el túnel seguro.");
+          }
+        };
+
+        ws.onerror = () => {
+          clearTimeout(connectTimeout);
+          if (!closedByUs) showError("Error conectando al servidor de señalización WebRTC.");
+        };
+
+        ws.onmessage = async ev => {
+          try {
+            const msg = JSON.parse(String(ev.data));
+            if (msg.type === "OPEN") {
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              const sdp = pc.localDescription?.toJSON ? pc.localDescription.toJSON() : pc.localDescription;
+              sendSig({
+                type: "OFFER",
+                dst: targetPeer,
+                payload: {
+                  sdp,
+                  connectionId: connId,
+                  type: "data",
+                  label: "cinemacord",
+                  serialization: "binary",
+                  reliable: true,
+                  browser: "Chrome"
+                }
+              });
+            } else if (msg.type === "ANSWER" && msg.payload?.sdp) {
+              await pc.setRemoteDescription(new RTCSessionDescription(msg.payload.sdp));
+              if (pendingCandidates.length) {
+                for (const c of pendingCandidates.splice(0)) {
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                }
+              }
+            } else if (msg.type === "CANDIDATE" && msg.payload?.candidate) {
+              if (pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(msg.payload.candidate)).catch(() => {});
+              } else if (pendingCandidates.length < 64) {
+                pendingCandidates.push(msg.payload.candidate);
+              }
+            } else if (msg.type === "ERROR" || msg.type === "EXPIRE" || msg.type === "LEAVE") {
+              clearTimeout(connectTimeout);
+              if (!closedByUs) showError(msg.payload?.msg || "El host no está conectado o cerró la sala.");
+            }
+          } catch {}
+        };
+
+        dc.onopen = () => {
+          dc.send(JSON.stringify({ type: "AUTH", token, mux: true }));
+        };
+
+        dc.onclose = () => {
+          clearTimeout(connectTimeout);
+          if (!closedByUs) {
+            postToSw({ type: "SW_CLEANUP" });
+            showError("El host cerró la conexión P2P.");
+          }
+        };
+
+        dc.onmessage = ev => {
+          if (typeof ev.data === "string") {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.type === "ERROR") {
+                clearTimeout(connectTimeout);
+                showError(msg.message || "Sala inválida o cerrada.");
+              } else if (msg.type === "META") {
+                clearTimeout(connectTimeout);
+                authed = true;
+                roomMeta = {
+                  token: msg.token || token,
+                  title: msg.title || fallbackTitle
+                };
+                roomTitleEl.textContent = roomMeta.title;
+                document.title = `${roomMeta.title} · CinemaCord`;
+                void mountPlayer().catch(err => {
+                  showError(err?.message || "No se pudo iniciar el reproductor P2P.");
+                });
+              } else if (msg.type === "HTTP_RES_HEAD") {
+                postToSw({
+                  type: "HTTP_RES_HEAD",
+                  reqSeq: msg.reqSeq,
+                  status: msg.status,
+                  headers: msg.headers
+                });
+              } else if (msg.type === "HTTP_RES_END") {
+                postToSw({ type: "HTTP_RES_END", reqSeq: msg.reqSeq });
+              } else if (msg.type === "HTTP_RES_ERR") {
+                postToSw({
+                  type: "HTTP_RES_ERR",
+                  reqSeq: msg.reqSeq,
+                  status: msg.status,
+                  message: msg.message
+                });
+              }
+            } catch {}
+            return;
+          }
+
+          const raw = ev.data;
+          if (!(raw instanceof ArrayBuffer) || raw.byteLength < 4) return;
+          const view = new DataView(raw);
+          const reqSeq = view.getUint32(0, false);
+          const copy = new Uint8Array(raw.byteLength - 4);
+          copy.set(new Uint8Array(raw, 4));
+          postToSw({ type: "HTTP_RES_CHUNK", reqSeq, chunk: copy.buffer }, [copy.buffer]);
+        };
+      };
+
+      void ensureServiceWorker().catch(() => {});
+      connect();
+    })();
+  </script>
+</body>
+</html>

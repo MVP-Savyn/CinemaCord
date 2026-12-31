@@ -8,10 +8,59 @@ import { React, showToast, UserStore } from "@webpack/common";
 import { getInitialPluginLang, PLUGIN_STRINGS, type PluginLang, SETTINGS_I18N } from "./i18n";
 import { applySettingsLocale, getPluginLang, onPluginLanguageChange, settings } from "./settings";
 import type { CinemaRoomSnapshot, StreamShareMode, StremioServerStatus, TunnelState, YouTubeSearchResult } from "./types";
+import { CinemaWebRTCSeeder } from "./webrtc";
 
 const t = () => PLUGIN_STRINGS[getPluginLang()];
 
 const CINEMA_LINK_RE = /https?:\/\/[^\s)"'<>]+\/cinema\/([A-Za-z0-9_-]+)(?:\?[^\s)>\]]*)?(?:#[^\s)>\]]*)?/i;
+const CINEMA_P2P_RE = /https?:\/\/[^\s)"'<>]+\/p2p\/?#([^\s)>\]]+)/i;
+
+const webrtcSeeder = new CinemaWebRTCSeeder();
+
+function parseCinemaLink(raw: string): {
+    url: string;
+    token: string;
+    peerId: string | null;
+    irohTicket: string | null;
+    isWebRtcPage: boolean;
+} | null {
+    const text = String(raw || "");
+    const tunnelMatch = text.match(CINEMA_LINK_RE);
+    if (tunnelMatch) {
+        const url = tunnelMatch[0];
+        const irohMatch = url.match(/#iroh=([A-Za-z0-9_%\-]+)/i);
+        let irohTicket: string | null = null;
+        if (irohMatch?.[1]) {
+            try { irohTicket = decodeURIComponent(irohMatch[1]); } catch { irohTicket = irohMatch[1]; }
+        }
+        return {
+            url,
+            token: tunnelMatch[1],
+            peerId: null,
+            irohTicket,
+            isWebRtcPage: false
+        };
+    }
+    const p2pMatch = text.match(CINEMA_P2P_RE);
+    if (p2pMatch) {
+        try {
+            const params = new URLSearchParams(p2pMatch[1]);
+            const token = params.get("key") || "";
+            const peerId = params.get("peer") || null;
+            if (!token || !peerId) return null;
+            return {
+                url: p2pMatch[0],
+                token,
+                peerId,
+                irohTicket: params.get("iroh") || null,
+                isWebRtcPage: true
+            };
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
 
 type BridgeEventEntry = {
     seq?: number;
@@ -366,8 +415,9 @@ async function updateCinemaRichPresence(payload: PresencePayload, force = false)
 
 async function handleRpcJoinRequest(data: { url?: string; }) {
     const roomUrl = String(data?.url || "").trim();
-    if (roomUrl && CINEMA_LINK_RE.test(roomUrl)) {
-        await joinActivityFromUrl(roomUrl, "CinemaCord");
+    const parsed = parseCinemaLink(roomUrl);
+    if (parsed) {
+        await joinActivityFromUrl(parsed.url, "CinemaCord");
     }
 }
 
@@ -554,12 +604,20 @@ async function stopCurrentCinemaSession() {
     voiceDisconnectSeenAtMs = null;
     const wasHost = activityState.isHost;
     const wasMirror = activityState.isMirror;
-    if (activityState.token) dismissedTokens.add(activityState.token);
-    if (wasHost && lastSharedToken) dismissedTokens.add(lastSharedToken);
+    if (activityState.token) {
+        dismissedTokens.add(activityState.token);
+        webrtcSeeder.removeSource(activityState.token);
+    }
+    if (wasHost && lastSharedToken) {
+        dismissedTokens.add(lastSharedToken);
+        webrtcSeeder.removeSource(lastSharedToken);
+    }
     activityState.loading = false;
     activityState.joined = false;
     activityState.embedUrl = null;
     activityState.inviteUrl = null;
+    activityState.pendingSecureTunnelUrl = null;
+    activityState.secureTunnelActivated = false;
     activityState.token = null;
     activityState.isHost = false;
     activityState.isMirror = false;
@@ -746,7 +804,7 @@ function openStreamModeModal(trigger: "chat" | "voice" = "chat") {
     card.append(title, grid);
     backdrop.appendChild(card);
     backdrop.onclick = closeModal;
-    document.body.appendChild(backdrop);
+    getOverlayHost().appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
 
     // Check Windows Firewall status asynchronously; show translucent banner if blocked/missing
@@ -885,7 +943,7 @@ async function openYouTubeModal(trigger: "chat" | "voice" = "chat") {
     modal.append(header, resultsWrap, loadingOverlay);
     backdrop.appendChild(modal);
     backdrop.onclick = closeModal;
-    document.body.appendChild(backdrop);
+    getOverlayHost().appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
 
     // Retry state
@@ -1113,6 +1171,8 @@ interface ActivityTileState {
     popoutPip: boolean;
     videoAspectRatio: number;
     pipRect: PipRect | null;
+    pendingSecureTunnelUrl?: string | null;
+    secureTunnelActivated?: boolean;
 }
 
 const activityState: ActivityTileState = {
@@ -1134,7 +1194,9 @@ const activityState: ActivityTileState = {
     pip: false,
     popoutPip: false,
     videoAspectRatio: 16 / 9,
-    pipRect: null
+    pipRect: null,
+    pendingSecureTunnelUrl: null,
+    secureTunnelActivated: false
 };
 
 const dismissedTokens = new Set<string>();
@@ -1973,6 +2035,23 @@ function clearTileInlineRect(el: HTMLElement) {
     el.style.borderRadius = "";
 }
 
+function getOverlayHost(): HTMLElement {
+    return (document.fullscreenElement as HTMLElement | null) || document.body;
+}
+
+function onFullscreenChange() {
+    const host = getOverlayHost();
+    if (tileRootEl && (activityState.joined || activityState.loading || activityState.inviteUrl)) {
+        ensureTileMountAndRender();
+    }
+    const modals = Array.from(document.querySelectorAll(".cc-modal-backdrop, .cc-launcher-backdrop")) as HTMLElement[];
+    for (const el of modals) {
+        if (el.parentElement !== host) {
+            host.appendChild(el);
+        }
+    }
+}
+
 function mountTileInto(parent: HTMLElement, child: HTMLElement): boolean {
     if (child.parentElement === parent) return false;
     const wasConnected = child.isConnected;
@@ -2178,7 +2257,7 @@ function ensureTileMountAndRender() {
         ensurePipResizeHandles(tileRootEl);
         tileRootEl.className = "cc-activity-tile pip-mode";
         tileRootEl.style.borderRadius = "";
-        mountTileInto(document.body, tileRootEl);
+        mountTileInto(getOverlayHost(), tileRootEl);
         const pipRect = ensureDefaultPipRect();
         applyPipRectToTile(tileRootEl, pipRect);
     } else if (callEl && activityState.maximized) {
@@ -2207,7 +2286,7 @@ function ensureTileMountAndRender() {
             const frontRect = computeFrontFocusRect(callEl, totalCallTiles >= 2);
             tileRootEl.className = "cc-activity-tile maximized";
             tileRootEl.style.borderRadius = "";
-            mountTileInto(document.body, tileRootEl);
+            mountTileInto(getOverlayHost(), tileRootEl);
             applyPipRectToTile(tileRootEl, frontRect);
         }
     } else if (callEl) {
@@ -2233,7 +2312,7 @@ function ensureTileMountAndRender() {
                 // Tile temporarily collapsed/offscreen -> mount into grid slot cleanly
                 clearSelfReplacedHosts();
                 anchoredTargetEl = null;
-                mountTileInto(document.body, tileRootEl);
+                mountTileInto(getOverlayHost(), tileRootEl);
                 tileRootEl.className = "cc-activity-tile floating-fallback";
                 clearTileInlineRect(tileRootEl);
             }
@@ -2275,7 +2354,7 @@ function ensureTileMountAndRender() {
                 clearGridHostClasses();
                 clearTileInlineRect(tileRootEl);
                 tileRootEl.className = "cc-activity-tile floating-fallback";
-                mountTileInto(document.body, tileRootEl);
+                mountTileInto(getOverlayHost(), tileRootEl);
             }
         }
     } else if (activityState.joined || activityState.loading) {
@@ -2286,7 +2365,7 @@ function ensureTileMountAndRender() {
         ensurePipResizeHandles(tileRootEl);
         tileRootEl.className = "cc-activity-tile pip-mode";
         tileRootEl.style.borderRadius = "";
-        mountTileInto(document.body, tileRootEl);
+        mountTileInto(getOverlayHost(), tileRootEl);
         const floatRect = ensureDefaultPipRect();
         applyPipRectToTile(tileRootEl, floatRect);
     } else {
@@ -2313,6 +2392,7 @@ function ensureTileMountAndRender() {
             loadedFrameSrc = resolvedBaseUrl;
             tileFrameEl.src = appendViewerProfileParams(activityState.embedUrl, true);
         }
+        syncSecureTunnelPill(tileRootEl);
     } else if (activityState.loading) {
         if (tileFrameEl) {
             tileFrameEl.src = "about:blank";
@@ -2634,7 +2714,7 @@ function openTorrentDirectPreJoinModal(
     actions.append(cancelBtn, confirmBtn);
     card.append(title, desc, errEl, actions);
     backdrop.appendChild(card);
-    document.body.appendChild(backdrop);
+    getOverlayHost().appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
 }
 
@@ -2755,7 +2835,7 @@ function openConnectionChoiceModal(
     card.append(title, desc, hint, grid);
     backdrop.appendChild(card);
     backdrop.onclick = closeModal;
-    document.body.appendChild(backdrop);
+    getOverlayHost().appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
 }
 
@@ -2788,10 +2868,11 @@ function joinTunnelViewer(embedUrl: string, roomUrl: string, token: string | nul
 }
 
 async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
-    const match = roomUrl.match(CINEMA_LINK_RE);
-    const token = match?.[1] || null;
+    const parsed = parseCinemaLink(roomUrl);
+    const token = parsed?.token || null;
+    const isWebRtcPage = Boolean(parsed?.isWebRtcPage);
     const native = getNative();
-    let embedUrl = `${roomUrl}${roomUrl.includes("?") ? "&" : "?"}embed=1`;
+    let embedUrl = isWebRtcPage ? "" : `${roomUrl}${roomUrl.includes("?") ? "&" : "?"}embed=1`;
     let isHost = false;
     let hostSnap: CinemaRoomSnapshot | null = null;
     try {
@@ -2832,11 +2913,9 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
         return;
     }
 
-    const irohMatch = roomUrl.match(/#iroh=([A-Za-z0-9_%\-]+)/i);
-    if (irohMatch && token && native?.joinIrohRoom) {
+    if (parsed?.irohTicket && token && native?.joinIrohRoom) {
         try {
-            const ticket = decodeURIComponent(irohMatch[1]);
-            const irohRes = await native.joinIrohRoom(ticket);
+            const irohRes = await native.joinIrohRoom(parsed.irohTicket);
             if (irohRes?.ok && irohRes.session?.localBaseUrl) {
                 const irohBase = irohRes.session.localBaseUrl.replace(/\/+$/, "");
                 const irohRoomUrl = `${irohBase}/cinema/${encodeURIComponent(token)}`;
@@ -2856,10 +2935,15 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
                 void native.leaveIrohSession?.(irohRes.session.sessionId).catch(() => {});
             }
         } catch (err) {
-            console.warn("[CinemaCord] iroh join fallback to HTTPS:", err);
+            console.warn("[CinemaCord] iroh join fallback:", err);
         }
     }
 
+    if (isWebRtcPage) {
+        try { showToast?.("CinemaCord: No se pudo conectar por iroh; abriendo sala WebRTC en el navegador..."); } catch {}
+        try { window.open(roomUrl, "_blank", "noopener,noreferrer"); } catch {}
+        return;
+    }
     const remoteSnap = await peekRemoteRoomState(roomUrl, token);
     if (!remoteSnap || remoteSnap.closed || !remoteSnap.token) {
         const reason = remoteSnap?.reason || t().peekUnavailableFallback;
@@ -2940,8 +3024,8 @@ async function joinActivityFromUrl(roomUrl: string, title = "CinemaCord") {
 
 function registerInviteFromChat(roomUrl: string, title: string, modeHint?: StreamShareMode) {
     if (activityState.joined || activityState.loading) return;
-    const m = roomUrl.match(CINEMA_LINK_RE);
-    const token = m?.[1] || null;
+    const parsed = parseCinemaLink(roomUrl);
+    const token = parsed?.token || null;
     if (!token || dismissedTokens.has(token) || probingInviteTokens.has(token)) return;
     const nextMode = modeHint || detectInviteMode(roomUrl);
     if (activityState.token === token && activityState.inviteUrl === roomUrl && activityState.inviteMode === nextMode) return;
@@ -2951,6 +3035,30 @@ function registerInviteFromChat(roomUrl: string, title: string, modeHint?: Strea
     probingInviteTokens.add(token);
     void (async () => {
         try {
+            if (parsed?.isWebRtcPage) {
+                if (!parsed.irohTicket) {
+                    return;
+                }
+                const irohRes = await getNative()?.joinIrohRoom?.(parsed.irohTicket);
+                if (!irohRes?.ok || !irohRes.session?.localBaseUrl) {
+                    dismissedTokens.add(token);
+                    return;
+                }
+                const irohRoomUrl = `${irohRes.session.localBaseUrl.replace(/\/+$/, "")}/cinema/${encodeURIComponent(token)}`;
+                const snap = await peekRemoteRoomState(irohRoomUrl, token);
+                void getNative()?.leaveIrohSession?.(irohRes.session.sessionId).catch(() => {});
+                if (!snap || snap.closed || !snap.token) {
+                    dismissedTokens.add(token);
+                    return;
+                }
+                if (activityState.joined || activityState.loading || dismissedTokens.has(token)) return;
+                activityState.inviteUrl = roomUrl;
+                activityState.inviteMode = "tunnel";
+                activityState.token = token;
+                activityState.title = snap.media?.title || title || "CinemaCord";
+                if (findVisibleCallContainer()) ensureTileMountAndRender();
+                return;
+            }
             let u: URL;
             try { u = new URL(roomUrl); } catch { dismissedTokens.add(token); return; }
             const stateUrl = `${u.origin}/api/room/${encodeURIComponent(token)}/state`;
@@ -2997,16 +3105,16 @@ function extractInviteMeta(rawText: string | undefined | null, roomUrl: string):
 
 function scanVisibleChatForInvite() {
     if (activityState.joined || activityState.loading || !findVisibleCallContainer()) return;
-    const links = Array.from(document.querySelectorAll('a[href*="/cinema/"]')) as HTMLAnchorElement[];
+    const links = Array.from(document.querySelectorAll('a[href*="/cinema/"], a[href*="/p2p/#"]')) as HTMLAnchorElement[];
     for (let i = links.length - 1; i >= 0; i--) {
         const a = links[i];
         const href = a.href || a.textContent || "";
-        const m = href.match(CINEMA_LINK_RE);
-        if (!m) continue;
+        const parsed = parseCinemaLink(href);
+        if (!parsed) continue;
         const msgEl = a.closest('[id^="chat-messages-"], [class*="message_"]');
         const contentEl = msgEl?.querySelector('[id^="message-content-"], [class*="messageContent_"]') || msgEl;
-        const meta = extractInviteMeta(contentEl?.textContent, m[0]);
-        registerInviteFromChat(m[0], meta.title, meta.mode);
+        const meta = extractInviteMeta(contentEl?.textContent, parsed.url);
+        registerInviteFromChat(parsed.url, meta.title, meta.mode);
         return;
     }
 }
@@ -3076,15 +3184,66 @@ async function deleteSharedInviteMessages() {
     }
 }
 
-async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, token: string, posterUrl?: string, _streamMode: StreamShareMode = "tunnel") {
+let secureTunnelIdleTimer: number | null = null;
+
+function bumpSecureTunnelActivity(root: HTMLElement) {
+    root.classList.remove("cc-pill-idle");
+    if (secureTunnelIdleTimer !== null) {
+        window.clearTimeout(secureTunnelIdleTimer);
+    }
+    secureTunnelIdleTimer = window.setTimeout(() => {
+        root.classList.add("cc-pill-idle");
+    }, 2400);
+}
+
+function syncSecureTunnelPill(root: HTMLElement) {
+    const shouldShow = Boolean(
+        activityState.isHost &&
+        activityState.joined &&
+        activityState.pendingSecureTunnelUrl &&
+        !activityState.secureTunnelActivated
+    );
+    const existing = root.querySelector(".cc-secure-tunnel-pill") as HTMLButtonElement | null;
+    if (!shouldShow) {
+        existing?.remove();
+        return;
+    }
+    if (root.dataset.ccPillBound !== "1") {
+        root.dataset.ccPillBound = "1";
+        root.addEventListener("mousemove", () => bumpSecureTunnelActivity(root));
+        root.addEventListener("mouseenter", () => bumpSecureTunnelActivity(root));
+        root.addEventListener("mouseleave", () => root.classList.add("cc-pill-idle"));
+    }
+    if (!existing) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cc-secure-tunnel-pill";
+        btn.innerHTML = `<span class="cc-secure-dot"></span><span>Activar túnel seguro</span>`;
+        btn.onclick = ev => {
+            ev.stopPropagation();
+            const url = activityState.pendingSecureTunnelUrl;
+            const tok = activityState.token;
+            if (!url || !tok) return;
+            activityState.secureTunnelActivated = true;
+            activityState.shareUrl = url;
+            btn.remove();
+            void updateCinemaRichPresence({ publicUrl: url, poster: activityState.poster || "" }, true);
+            void shareCinemaLinkIfNeeded(activityState.title, url, tok, activityState.poster || "", "tunnel", true);
+        };
+        root.appendChild(btn);
+        bumpSecureTunnelActivity(root);
+    }
+}
+
+async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, token: string, posterUrl?: string, _streamMode: StreamShareMode = "tunnel", force = false) {
     if (!settings.store.autoShareLinkInChat || !shareUrl || !/^https:\/\//i.test(shareUrl)) return;
-    if (lastSharedToken === token) return;
+    if (!force && lastSharedToken === token) return;
 
     await deleteSharedInviteMessages();
 
     const s = t();
     let finalShareUrl = shareUrl;
-    if (!/#iroh=/i.test(finalShareUrl)) {
+    if (!/\/p2p\/?#/i.test(finalShareUrl) && !/#iroh=/i.test(finalShareUrl)) {
         try {
             const irohInfo = await getNative()?.getIrohTicket?.();
             if (irohInfo?.enabled && irohInfo.ticket) {
@@ -3092,7 +3251,10 @@ async function shareCinemaLinkIfNeeded(finalTitle: string, shareUrl: string, tok
             }
         } catch {}
     }
-    const msgContent = `🎬 **${finalTitle}**\n[${s.chatJoinLinkText}](${finalShareUrl})`;
+    const hasPoster = Boolean(posterUrl && /^https?:\/\//i.test(posterUrl));
+    const msgContent = hasPoster
+        ? `🎬 **${finalTitle}**\n[${s.chatJoinLinkText}](${finalShareUrl})`
+        : `> 🎬 **${finalTitle}**\n> [${s.chatJoinLinkText}](${finalShareUrl})`;
     const { RestAPI } = getCommonStores();
 
     const candidates = resolveTargetShareChannels();
@@ -3183,11 +3345,29 @@ async function applyStartedRoom(res: { snapshot: CinemaRoomSnapshot; hostSecret:
         ? `${res.tunnel.publicUrl.replace(/\/+$/, "")}/cinema/${encodeURIComponent(token)}`
         : "";
     const publicShare = res.snapshot.publicUrl || pendingPublic || tunnelRoomUrl || "";
-    const shareUrl = publicShare || res.snapshot.localUrl;
     const embedUrl = `${res.snapshot.localUrl}?embed=1&host=${encodeURIComponent(res.hostSecret)}`;
     const finalTitle = res.snapshot.media?.title || "CinemaCord";
     const posterUrl = res.snapshot.media?.poster || "";
     const mode: StreamShareMode = res.snapshot.streamMode === "torrent-direct" ? "torrent-direct" : "tunnel";
+
+    let localMediaPort = 0;
+    try { localMediaPort = Number(new URL(res.snapshot.localUrl).port) || 0; } catch {}
+    if (localMediaPort > 0) {
+        webrtcSeeder.setSource({
+            token,
+            title: finalTitle,
+            localServerPort: localMediaPort,
+            active: true
+        });
+    }
+
+    const irohPromise = getNative()?.getIrohTicket?.().catch(() => null) ?? Promise.resolve(null);
+    const wsConnectPromise = localMediaPort > 0
+        ? Promise.race([
+            webrtcSeeder.ensureConnected().catch(() => null),
+            new Promise<null>(resolve => window.setTimeout(() => resolve(null), 3500))
+        ])
+        : Promise.resolve(null);
 
     activityState.loading = false;
     activityState.loadingLogo = "";
@@ -3196,7 +3376,7 @@ async function applyStartedRoom(res: { snapshot: CinemaRoomSnapshot; hostSecret:
     activityState.joined = true;
     activityState.embedUrl = embedUrl;
     activityState.inviteUrl = null;
-    activityState.shareUrl = shareUrl;
+    activityState.shareUrl = res.snapshot.localUrl;
     activityState.poster = posterUrl;
     activityState.title = finalTitle;
     activityState.token = token;
@@ -3205,9 +3385,21 @@ async function applyStartedRoom(res: { snapshot: CinemaRoomSnapshot; hostSecret:
     activityState.maximized = false;
     activityState.popoutPip = false;
     activityState.videoAspectRatio = 16 / 9;
+    activityState.pendingSecureTunnelUrl = publicShare || null;
+    activityState.secureTunnelActivated = false;
     rememberSessionVoiceChannel();
     void getNative()?.closePipPopoutWindow?.().catch(() => {});
     ensureTileMountAndRender();
+
+    const [irohInfo] = await Promise.all([irohPromise, wsConnectPromise]);
+    const irohTicket = (irohInfo?.enabled && irohInfo.ticket) ? irohInfo.ticket : null;
+    const p2pUrl = localMediaPort > 0
+        ? webrtcSeeder.buildShareUrl(token, finalTitle, irohTicket)
+        : publicShare;
+
+    if (p2pUrl) {
+        activityState.shareUrl = p2pUrl;
+    }
     void updateCinemaRichPresence({
         title: finalTitle,
         subtitle: res.snapshot.media?.subtitle || "",
@@ -3216,11 +3408,13 @@ async function applyStartedRoom(res: { snapshot: CinemaRoomSnapshot; hostSecret:
         durationSec: Number(res.snapshot.hls?.durationSec || 0),
         paused: Boolean(res.snapshot.paused),
         viewers: Math.max(1, Number(res.snapshot.viewers || 1)),
-        publicUrl: publicShare,
+        publicUrl: p2pUrl || publicShare,
         token
     }, true);
 
-    await shareCinemaLinkIfNeeded(finalTitle, publicShare, token, posterUrl, mode);
+    if (p2pUrl) {
+        await shareCinemaLinkIfNeeded(finalTitle, p2pUrl, token, posterUrl, mode);
+    }
 }
 
 function handleBridgeEventEntry(entry: BridgeEventEntry) {
@@ -3263,11 +3457,19 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
     } else if (entry.kind === "tunnel-ready" && entry.data?.publicUrl) {
         const tok = entry.data.token || activityState.token || "active";
         if (activityState.joined && (!entry.data.token || activityState.token === entry.data.token)) {
-            activityState.shareUrl = entry.data.publicUrl;
             const posterUrl = entry.data.poster || activityState.poster || "";
             const mode: StreamShareMode = entry.data.streamMode === "torrent-direct" ? "torrent-direct" : "tunnel";
-            void updateCinemaRichPresence({ publicUrl: entry.data.publicUrl, poster: posterUrl }, true);
-            void shareCinemaLinkIfNeeded(entry.data.title || activityState.title, entry.data.publicUrl, tok, posterUrl, mode);
+            if (activityState.isHost && lastSharedToken === tok && !activityState.secureTunnelActivated) {
+                // Already streaming P2P-first: surface the green "Activar túnel seguro" pill instead of interrupting
+                activityState.pendingSecureTunnelUrl = entry.data.publicUrl;
+                ensureTileMountAndRender();
+            } else {
+                activityState.shareUrl = entry.data.publicUrl;
+                activityState.pendingSecureTunnelUrl = entry.data.publicUrl;
+                activityState.secureTunnelActivated = true;
+                void updateCinemaRichPresence({ publicUrl: entry.data.publicUrl, poster: posterUrl }, true);
+                void shareCinemaLinkIfNeeded(entry.data.title || activityState.title, entry.data.publicUrl, tok, posterUrl, mode);
+            }
         } else if (entry.data.token) {
             pendingTunnelUrlByToken.set(entry.data.token, entry.data.publicUrl);
         }
@@ -3348,12 +3550,20 @@ function handleBridgeEventEntry(entry: BridgeEventEntry) {
             voiceDisconnectSeenAtMs = null;
             const wasHost = activityState.isHost;
             const wasMirror = activityState.isMirror;
-            if (activityState.token) dismissedTokens.add(activityState.token);
-            if (wasHost && lastSharedToken) dismissedTokens.add(lastSharedToken);
+            if (activityState.token) {
+                dismissedTokens.add(activityState.token);
+                webrtcSeeder.removeSource(activityState.token);
+            }
+            if (wasHost && lastSharedToken) {
+                dismissedTokens.add(lastSharedToken);
+                webrtcSeeder.removeSource(lastSharedToken);
+            }
             activityState.loading = false;
             activityState.joined = false;
             activityState.embedUrl = null;
             activityState.inviteUrl = null;
+            activityState.pendingSecureTunnelUrl = null;
+            activityState.secureTunnelActivated = false;
             activityState.token = null;
             activityState.isHost = false;
             activityState.isMirror = false;
@@ -3468,10 +3678,10 @@ function openUrlLauncherModal() {
             errEl.textContent = s.urlErrEmpty;
             return;
         }
-        const roomMatch = raw.match(CINEMA_LINK_RE);
-        if (roomMatch) {
+        const parsedRoom = parseCinemaLink(raw);
+        if (parsedRoom) {
             closeModal();
-            await joinActivityFromUrl(roomMatch[0], "CinemaCord");
+            await joinActivityFromUrl(parsedRoom.url, "CinemaCord");
             return;
         }
         const looksLocal = /^([A-Za-z]:[\\/]|\\\\|\/|file:\/\/)/i.test(raw);
@@ -3528,7 +3738,7 @@ function openUrlLauncherModal() {
     actions.append(fileBtn, cancelBtn, submitBtn);
     card.append(title, desc, input, errEl, actions);
     backdrop.appendChild(card);
-    document.body.appendChild(backdrop);
+    getOverlayHost().appendChild(backdrop);
     window.addEventListener("keydown", onKey, true);
     window.setTimeout(() => input.focus(), 20);
 }
@@ -3877,6 +4087,7 @@ function onGlobalWindowMessage(ev: MessageEvent) {
         ensureTileMountAndRender();
     } else if (cmd === "close" || cmd === "ended") {
         clearCinemaRichPresence();
+        webrtcSeeder.clearSources();
         void deleteSharedInviteMessages();
         sessionConnectedVoiceId = null;
         voiceDisconnectSeenAtMs = null;
@@ -3884,14 +4095,18 @@ function onGlobalWindowMessage(ev: MessageEvent) {
         const wasMirror = activityState.isMirror;
         if (activityState.token) {
             dismissedTokens.add(activityState.token);
+            webrtcSeeder.removeSource(activityState.token);
         }
         if (wasHost && lastSharedToken) {
             dismissedTokens.add(lastSharedToken);
+            webrtcSeeder.removeSource(lastSharedToken);
         }
         activityState.loading = false;
         activityState.joined = false;
         activityState.embedUrl = null;
         activityState.inviteUrl = null;
+        activityState.pendingSecureTunnelUrl = null;
+        activityState.secureTunnelActivated = false;
         activityState.token = null;
         activityState.isHost = false;
         activityState.isMirror = false;
@@ -3966,11 +4181,10 @@ export default definePlugin({
         render: CinemaChatBarButton
     },
     renderMessageAccessory({ message }: { message: { content?: string; }; }) {
-        const match = message?.content?.match(CINEMA_LINK_RE);
-        if (!match) return null;
-        const roomUrl = match[0];
-        const meta = extractInviteMeta(message?.content, roomUrl);
-        registerInviteFromChat(roomUrl, meta.title, meta.mode);
+        const parsed = parseCinemaLink(message?.content || "");
+        if (!parsed) return null;
+        const meta = extractInviteMeta(message?.content, parsed.url);
+        registerInviteFromChat(parsed.url, meta.title, meta.mode);
         return null;
     },
     start() {
@@ -3994,6 +4208,7 @@ export default definePlugin({
         window.addEventListener("click", onGlobalCallClick, true);
         window.addEventListener("keydown", onGlobalKeyDown, true);
         window.addEventListener("resize", onGlobalResize);
+        document.addEventListener("fullscreenchange", onFullscreenChange);
         window.addEventListener("dragenter", onGlobalDragOverOrEnter, true);
         window.addEventListener("dragover", onGlobalDragOverOrEnter, true);
         window.addEventListener("dragleave", onGlobalDragLeave, true);
@@ -4069,6 +4284,7 @@ export default definePlugin({
         window.removeEventListener("click", onGlobalCallClick, true);
         window.removeEventListener("keydown", onGlobalKeyDown, true);
         window.removeEventListener("resize", onGlobalResize);
+        document.removeEventListener("fullscreenchange", onFullscreenChange);
         window.removeEventListener("dragenter", onGlobalDragOverOrEnter, true);
         window.removeEventListener("dragover", onGlobalDragOverOrEnter, true);
         window.removeEventListener("dragleave", onGlobalDragLeave, true);
@@ -4103,6 +4319,7 @@ export default definePlugin({
         }
         document.querySelectorAll("[data-cinemacord-call-btn]").forEach(el => el.remove());
         clearCinemaRichPresence();
+        webrtcSeeder.clearSources();
         void deleteSharedInviteMessages();
         void getNative()?.closePipPopoutWindow?.().catch(() => {});
         removeActivityTileDom();

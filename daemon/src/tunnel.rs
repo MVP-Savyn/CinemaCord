@@ -617,7 +617,7 @@ impl TunnelManager {
         }
         let mgr = self.clone();
         tokio::spawn(async move {
-            let backoffs = [0u64, 4, 12];
+            let backoffs = [0u64];
             let mut last_cf_err = String::new();
             for (attempt, delay_s) in backoffs.into_iter().enumerate() {
                 if delay_s > 0 {
@@ -645,9 +645,6 @@ impl TunnelManager {
                     backoffs.len(),
                     out.error
                 );
-                if last_cf_err.contains("429") {
-                    break;
-                }
             }
             if *mgr.generation.lock().unwrap() != target_gen {
                 return;
@@ -660,9 +657,10 @@ impl TunnelManager {
             if st.running && st.public_url.is_some() {
                 return;
             }
-            info!("Cloudflare tunnel unavailable; falling back to localhost.run SSH tunnel");
+            info!("[localhost.run] Cloudflare tunnel unavailable; starting fallback SSH tunnel");
             let fb = mgr.start_localhost_run_locked(local_media_port, target_gen).await;
             if !fb.running && *mgr.generation.lock().unwrap() == target_gen {
+                warn!("[localhost.run] Fallback SSH tunnel failed: {:?}", fb.error);
                 let fb_err = fb.error.unwrap_or_default();
                 let msg = if last_cf_err.is_empty() {
                     fb_err
@@ -710,7 +708,7 @@ impl TunnelManager {
         }
         let mgr = self.clone();
         tokio::spawn(async move {
-            let backoffs = [0u64, 4, 12];
+            let backoffs = [0u64];
             let mut last_cf_err = String::new();
             for (attempt, delay_s) in backoffs.into_iter().enumerate() {
                 if delay_s > 0 {
@@ -738,9 +736,6 @@ impl TunnelManager {
                     backoffs.len(),
                     out.error
                 );
-                if last_cf_err.contains("429") {
-                    break;
-                }
             }
             if *mgr.generation.lock().unwrap() != my_gen {
                 return;
@@ -753,9 +748,10 @@ impl TunnelManager {
             if st.running && st.public_url.is_some() {
                 return;
             }
-            info!("Rotated Cloudflare tunnel unavailable; falling back to localhost.run SSH tunnel");
+            info!("[localhost.run] Rotated Cloudflare tunnel unavailable; starting fallback SSH tunnel");
             let fb = mgr.start_localhost_run_locked(local_media_port, my_gen).await;
             if !fb.running && *mgr.generation.lock().unwrap() == my_gen {
+                warn!("[localhost.run] Rotated fallback SSH tunnel failed: {:?}", fb.error);
                 let fb_err = fb.error.unwrap_or_default();
                 let msg = if last_cf_err.is_empty() {
                     fb_err
@@ -1015,13 +1011,13 @@ impl TunnelManager {
                     if *self.generation.lock().unwrap() != gen {
                         return self.get_state();
                     }
-                    let ready = wait_for_tunnel_ready(&public_url, Duration::from_secs(40)).await;
+                    let ready = wait_for_tunnel_ready(&public_url, Duration::from_secs(75)).await;
                     if *self.generation.lock().unwrap() != gen {
                         return self.get_state();
                     }
                     if !ready {
                         warn!(
-                            "Quick tunnel {} did not verify via DoH/health within 40s; discarding so retry gets a fresh tunnel",
+                            "Quick tunnel {} did not verify via DoH/health within 75s; discarding so retry gets a fresh tunnel",
                             public_url
                         );
                         self.stop_child_only().await;
@@ -1092,8 +1088,12 @@ impl TunnelManager {
         self.stop_child_only().await;
 
         let ssh_bin = match find_ssh_binary() {
-            Some(b) => b,
+            Some(b) => {
+                info!("[localhost.run] Using ssh binary: {:?}", b);
+                b
+            }
             None => {
+                warn!("[localhost.run] No SSH binary found (OpenSSH / Git SSH)");
                 let st = TunnelState {
                     running: false,
                     public_url: None,
