@@ -297,6 +297,57 @@ const entrypoints = {
     preload: hasFile("addon-preload.js") ? "addon-preload.js" : null
 };
 
+const manifestI18n = {
+    es: {
+        short: "Mira películas, series, vídeos de YouTube y archivos locales en grupo dentro de Discord, en calidad original y todos sincronizados.",
+        summary: "CinemaCord añade una sala de cine dentro de tus canales de voz y llamadas de Discord (o en una ventana flotante). Puedes reproducir películas, series de Stremio, vídeos de YouTube, torrents o archivos de tu ordenador y compartirlos al instante con tus amigos. Todos ven exactamente el mismo segundo, con opción de cambiar el idioma del audio y los subtítulos, e incluso quienes no tienen el plugin pueden entrar desde el navegador o el móvil mediante un enlace.",
+        advantages: [
+            "Calidad original en HD o 4K sin pixelación, sin tirones y sin necesitar Discord Nitro.",
+            "Sincronización automática para que nadie vaya adelantado ni retrasado respecto al resto.",
+            "Tus amigos pueden unirse desde un navegador o un teléfono sin instalar plugins.",
+            "Control de subtítulos e idioma de audio desde el propio reproductor.",
+            "Funciona en canales de voz, llamadas privadas y ventana flotante encima de otras aplicaciones."
+        ],
+        disclaimer: "Cada usuario es responsable del contenido, los enlaces y los complementos externos que reproduce. En las conexiones directas entre espectadores tu dirección IP puede ser visible para quienes se unan; activa la opción de túnel seguro si prefieres ocultarla."
+    },
+    en: {
+        short: "Watch movies, shows, YouTube videos, and local files together in Discord in original quality, perfectly in sync.",
+        summary: "CinemaCord turns your Discord voice channels and private calls (or a floating window) into a shared movie room. You can play movies, Stremio shows, YouTube videos, torrents, or files from your computer and watch them with friends right away. Everyone stays on the exact same second, with options to pick audio languages and subtitles, and friends without the plugin can still join from a web browser or phone with a link.",
+        advantages: [
+            "Original HD or 4K video quality without screen-share blur, frame drops, or Discord Nitro.",
+            "Automatic playback sync so nobody ends up ahead of or behind the group.",
+            "Friends can join from a web browser or phone without installing any plugins.",
+            "Built-in audio language and subtitle controls right inside the player.",
+            "Works in voice channels, private calls, and a floating window over other apps."
+        ],
+        disclaimer: "Each user is responsible for the content, links, and external add-ons they choose to play. Direct connections between viewers may reveal your IP address to people who join; turn on the secure tunnel option if you want to hide it."
+    },
+    pt: {
+        short: "Assista a filmes, séries, vídeos do YouTube e arquivos locais em grupo no Discord, em qualidade original e todos sincronizados.",
+        summary: "O CinemaCord transforma seus canais de voz e chamadas do Discord (ou uma janela flutuante) em uma sala de cinema compartilhada. Você pode reproduzir filmes, séries do Stremio, vídeos do YouTube, torrents ou arquivos do seu computador com seus amigos na hora. Todos acompanham exatamente o mesmo segundo, com escolha de idioma de áudio e legendas, e quem não tem o plugin também pode entrar pelo navegador ou celular usando um link.",
+        advantages: [
+            "Qualidade original em HD ou 4K sem imagem borrada, sem travamentos e sem precisar de Discord Nitro.",
+            "Sincronização automática para que ninguém fique adiantado ou atrasado em relação ao grupo.",
+            "Seus amigos podem entrar pelo navegador ou celular sem instalar plugins.",
+            "Controle de idioma de áudio e legendas direto no próprio reprodutor.",
+            "Funciona em canais de voz, chamadas privadas e em janela flutuante sobre outros aplicativos."
+        ],
+        disclaimer: "Cada usuário é responsável pelo conteúdo, links e complementos externos que escolhe reproduzir. Em conexões diretas entre espectadores, seu endereço IP pode ficar visível para quem entrar; ative a opção de túnel seguro se preferir ocultá-lo."
+    },
+    fr: {
+        short: "Regardez des films, séries, vidéos YouTube et fichiers locaux ensemble dans Discord, en qualité d'origine et bien synchronisés.",
+        summary: "CinemaCord transforme vos salons vocaux et appels Discord (ou une fenêtre flottante) en salle de cinéma partagée. Vous pouvez lancer des films, des séries Stremio, des vidéos YouTube, des torrents ou des fichiers de votre ordinateur pour les regarder aussitôt avec vos amis. Tout le monde reste calé sur la même seconde, avec le choix de la langue audio et des sous-titres, et même sans le plugin vos amis peuvent rejoindre depuis un navigateur ou un téléphone via un lien.",
+        advantages: [
+            "Qualité d'image HD ou 4K d'origine sans flou de partage d'écran, sans saccades et sans Discord Nitro.",
+            "Synchronisation automatique pour que personne ne soit en avance ou en retard sur le groupe.",
+            "Vos amis peuvent rejoindre depuis un navigateur web ou un téléphone sans installer de plugin.",
+            "Réglage des sous-titres et de la langue audio directement dans le lecteur.",
+            "Fonctionne en salon vocal, en appel privé et en fenêtre flottante par-dessus vos applications."
+        ],
+        disclaimer: "Chaque utilisateur est responsable des contenus, liens et extensions externes qu'il choisit de lire. Avec une connexion directe entre spectateurs, votre adresse IP peut être visible par les participants ; activez l'option de tunnel sécurisé si vous préférez la masquer."
+    }
+};
+
 const manifest = {
     id: "CinemaCord",
     name: "CinemaCord",
@@ -312,7 +363,8 @@ const manifest = {
     sidecarBinary: hasSidecar ? sidecarRel : null,
     platforms: [targetPlatform],
     csp: {},
-    allowFrameEmbedding: ["web.stremio.com", "app.strem.io"]
+    allowFrameEmbedding: ["web.stremio.com", "app.strem.io"],
+    i18n: manifestI18n
 };
 
 fs.writeFileSync(

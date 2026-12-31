@@ -348,6 +348,30 @@ function main() {
                 }
             }
 
+            if (!manifest.i18n || typeof manifest.i18n !== "object" || Array.isArray(manifest.i18n)) {
+                fail(errors, "manifest.i18n must be an object with es, en, pt and fr translations.");
+            } else {
+                for (const locale of ["es", "en", "pt", "fr"]) {
+                    const entry = manifest.i18n[locale];
+                    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+                        fail(errors, `manifest.i18n.${locale} must be an object.`);
+                        continue;
+                    }
+                    if (typeof entry.short !== "string" || !entry.short.trim()) {
+                        fail(errors, `manifest.i18n.${locale}.short must be a non-empty string.`);
+                    }
+                    if (typeof entry.summary !== "string" || !entry.summary.trim()) {
+                        fail(errors, `manifest.i18n.${locale}.summary must be a non-empty string.`);
+                    }
+                    if (!Array.isArray(entry.advantages) || entry.advantages.length === 0 || !entry.advantages.every(item => typeof item === "string" && item.trim())) {
+                        fail(errors, `manifest.i18n.${locale}.advantages must be a non-empty array of non-empty strings.`);
+                    }
+                    if (entry.disclaimer !== undefined && entry.disclaimer !== null && (typeof entry.disclaimer !== "string" || !entry.disclaimer.trim())) {
+                        fail(errors, `manifest.i18n.${locale}.disclaimer must be a non-empty string when provided.`);
+                    }
+                }
+            }
+
             if (expectPlatform) {
                 if (!Array.isArray(manifest.platforms) || manifest.platforms.length !== 1 || manifest.platforms[0] !== expectPlatform) {
                     fail(errors, `manifest.platforms must be [${JSON.stringify(expectPlatform)}], got ${JSON.stringify(manifest.platforms)}`);
