@@ -104,3 +104,9 @@ npm run build:win
 ```
 
 Los instaladores de macOS (`installer/macos/build-macos-pkg.sh`), Linux (`installer/linux/build-linux-pkgs.sh`) y Windows se compilan automáticamente en cada tag `v*` mediante [`.github/workflows/release-installers.yml`](.github/workflows/release-installers.yml).
+
+---
+
+## Nota de desarrollo
+
+Este proyecto ha sido desarrollado mediante *vibecoding* asistido por IA ([Google Antigravity](https://antigravity.google/)), aplicando conocimientos informáticos y criterio técnico para cuidar la arquitectura, la sincronización y el buen rendimiento de todas sus funciones.
